@@ -4,6 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.UiModeManager
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.WindowManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -181,6 +187,86 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 else -> result.notImplemented()
+            }
+        }
+
+        val deviceChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "app.spancast/device")
+        this.deviceChannel = deviceChannel
+        deviceChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isTv" -> result.success(isTvDevice())
+                "deviceName" -> result.success(readDeviceName())
+                "initialLink" -> result.success(pairingLinkFrom(intent))
+                "setKeepScreenOn" -> {
+                    val enable = call.argument<Boolean>("enable") ?: false
+                    setKeepScreenOn(enable)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+
+    private var deviceChannel: MethodChannel? = null
+
+    /** Returns a spancast://connect link carried by [intent] (QR code opened by the camera app). */
+    private fun pairingLinkFrom(intent: Intent?): String? {
+        val data = intent?.data ?: return null
+        return if (data.scheme == "spancast" && data.host == "connect") data.toString() else null
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pairingLinkFrom(intent)?.let { deviceChannel?.invokeMethod("onLink", it) }
+    }
+    private var screenWakeLock: PowerManager.WakeLock? = null
+
+    private fun isTvDevice(): Boolean {
+        val uiMode = (getSystemService(Context.UI_MODE_SERVICE) as UiModeManager).currentModeType
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            packageManager.hasSystemFeature("android.software.leanback_only")
+    }
+
+    private fun readDeviceName(): String {
+        val name = try {
+            Settings.Global.getString(contentResolver, "device_name")
+        } catch (_: Exception) {
+            null
+        }
+        return if (!name.isNullOrBlank()) name else Build.MODEL ?: "Android"
+    }
+
+    /**
+     * Keeps the display awake while a stream is shown. FLAG_KEEP_SCREEN_ON stops the
+     * Android TV screensaver (Daydream) from starting; the short ACQUIRE_CAUSES_WAKEUP
+     * wake lock dismisses a screensaver that is already running when a sender connects.
+     */
+    private fun setKeepScreenOn(enable: Boolean) {
+        runOnUiThread {
+            if (enable) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                try {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    if (screenWakeLock == null) {
+                        @Suppress("DEPRECATION")
+                        screenWakeLock = pm.newWakeLock(
+                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                            "SpanCast:StreamWake"
+                        ).apply { setReferenceCounted(false) }
+                    }
+                    screenWakeLock?.acquire(3000L)
+                } catch (e: Exception) {
+                    android.util.Log.w("MainActivity", "wake lock failed: ${e.message}")
+                }
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                try {
+                    if (screenWakeLock?.isHeld == true) screenWakeLock?.release()
+                } catch (_: Exception) {
+                }
             }
         }
     }

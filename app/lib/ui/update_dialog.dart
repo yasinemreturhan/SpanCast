@@ -34,7 +34,7 @@ class UpdateDialog extends StatefulWidget {
                 Text('Uygulamanız güncel (v${UpdateService.currentVersionName})'),
               ],
             ),
-            backgroundColor: const Color(0xFF161B22),
+            backgroundColor: const Color(0xFF141B2E),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -103,7 +103,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
     final info = widget.updateInfo;
 
     return AlertDialog(
-      backgroundColor: const Color(0xFF161B22),
+      backgroundColor: const Color(0xFF141B2E),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: Colors.cyanAccent.withValues(alpha: 0.3)),
@@ -177,7 +177,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
               constraints: const BoxConstraints(maxHeight: 120),
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: const Color(0xFF0D1117),
+                color: const Color(0xFF0A0F1E),
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: Colors.white12),
               ),

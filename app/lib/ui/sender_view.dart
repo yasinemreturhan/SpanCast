@@ -6,8 +6,11 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../core/client/signaling_client.dart';
 import '../core/discovery/device_model.dart';
 import '../core/discovery/discovery_service.dart';
+import '../core/protocol/pairing_link.dart';
 import '../core/storage/trust_store.dart';
+import '../core/utils/device_utils.dart';
 import '../core/webrtc/webrtc_manager.dart';
+import 'qr_scan_page.dart';
 
 class SenderView extends StatefulWidget {
   const SenderView({super.key});
@@ -41,12 +44,20 @@ class _SenderViewState extends State<SenderView> {
   String? _selectedSourceId;
   int _targetFps = 30;
   bool _hasMacScreenPermission = true;
+  StreamSubscription<PairingLink>? _linkSub;
 
   @override
   void initState() {
     super.initState();
     _startStopwatch();
     _initDiscovery();
+    _linkSub = DeviceUtils.pairingLinks.listen(_applyPairingLink);
+    final pending = DeviceUtils.takePendingPairingLink();
+    if (pending != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _applyPairingLink(pending);
+      });
+    }
     if (WebRTC.platformIsDesktop) {
       _loadDesktopSources();
     }
@@ -121,6 +132,28 @@ class _SenderViewState extends State<SenderView> {
         setState(() => _currentTimestamp = '$h:$m:$s.$ms');
       }
     });
+  }
+
+  bool get _canScanQr => Platform.isAndroid || Platform.isIOS;
+
+  /// Fills in the receiver from a scanned QR code / opened link and starts
+  /// sharing right away when a PIN (or a saved trust token) is available.
+  void _applyPairingLink(PairingLink link) {
+    if (_isStreaming) return;
+    setState(() {
+      _hostController.text = link.host;
+      if (link.pin != null) _pinController.text = link.pin!;
+      _selectedDeviceToken = _trustStore?.getToken(link.host);
+      _statusMessage = '${link.name ?? link.host} bulundu, bağlanılıyor...';
+    });
+    if (link.pin != null || _selectedDeviceToken != null) {
+      _startSharing();
+    }
+  }
+
+  Future<void> _scanQr() async {
+    final link = await QrScanPage.open(context);
+    if (link != null && mounted) _applyPairingLink(link);
   }
 
   void _selectDevice(DiscoveredDevice device) {
@@ -274,6 +307,7 @@ class _SenderViewState extends State<SenderView> {
 
   @override
   void dispose() {
+    _linkSub?.cancel();
     _discovery.dispose();
     _stopwatchTimer?.cancel();
     _stopSharing();
@@ -290,10 +324,10 @@ class _SenderViewState extends State<SenderView> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 560),
           child: Card(
-            color: const Color(0xFF161B22),
+            color: const Color(0xFF141B2E),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(20),
-              side: const BorderSide(color: Color(0xFF30363D)),
+              side: const BorderSide(color: Color(0x1FFFFFFF)),
             ),
             child: Padding(
               padding: const EdgeInsets.all(28),
@@ -312,6 +346,19 @@ class _SenderViewState extends State<SenderView> {
 
                   // Discovered devices panel
                   if (!_isStreaming) ...[
+                    if (_canScanQr) ...[
+                      FilledButton.icon(
+                        onPressed: _scanQr,
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: const Text('QR Okut ve Bağlan'),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                    ],
                     _buildDiscoveredDevicesList(),
                     const SizedBox(height: 18),
                   ],
@@ -366,7 +413,7 @@ class _SenderViewState extends State<SenderView> {
                               )
                             : null,
                         filled: true,
-                        fillColor: const Color(0xFF0D1117),
+                        fillColor: const Color(0xFF0A0F1E),
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                       ),
                     ),
@@ -383,7 +430,7 @@ class _SenderViewState extends State<SenderView> {
                           labelStyle: const TextStyle(color: Colors.blueAccent),
                           prefixIcon: const Icon(Icons.pin, color: Colors.blueAccent),
                           filled: true,
-                          fillColor: const Color(0xFF0D1117),
+                          fillColor: const Color(0xFF0A0F1E),
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                         ),
                       ),
@@ -397,7 +444,7 @@ class _SenderViewState extends State<SenderView> {
                         labelStyle: const TextStyle(color: Colors.white70),
                         prefixIcon: const Icon(Icons.devices, color: Colors.white70),
                         filled: true,
-                        fillColor: const Color(0xFF0D1117),
+                        fillColor: const Color(0xFF0A0F1E),
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                       ),
                     ),
@@ -406,7 +453,7 @@ class _SenderViewState extends State<SenderView> {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF0D1117),
+                        color: const Color(0xFF0A0F1E),
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: Colors.white12),
                       ),
@@ -447,7 +494,7 @@ class _SenderViewState extends State<SenderView> {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF0D1117),
+                        color: const Color(0xFF0A0F1E),
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: Colors.white12),
                       ),
@@ -578,7 +625,7 @@ class _SenderViewState extends State<SenderView> {
                       padding: const EdgeInsets.all(12),
                       margin: const EdgeInsets.only(bottom: 16),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF0D1117),
+                        color: const Color(0xFF0A0F1E),
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: Colors.white12),
                       ),
@@ -660,7 +707,7 @@ class _SenderViewState extends State<SenderView> {
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0D1117),
+                      color: const Color(0xFF0A0F1E),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: Colors.white12),
                     ),
@@ -774,7 +821,7 @@ class _SenderViewState extends State<SenderView> {
           Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: const Color(0xFF0D1117),
+              color: const Color(0xFF0A0F1E),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: Colors.white12),
             ),
@@ -809,7 +856,7 @@ class _SenderViewState extends State<SenderView> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     decoration: BoxDecoration(
-                      color: isSelected ? Colors.cyan.withValues(alpha: 0.2) : const Color(0xFF0D1117),
+                      color: isSelected ? Colors.cyan.withValues(alpha: 0.2) : const Color(0xFF0A0F1E),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
                         color: isSelected ? Colors.cyanAccent : (isTrusted ? Colors.greenAccent.withValues(alpha: 0.6) : Colors.white12),
@@ -888,11 +935,11 @@ class _SenderViewState extends State<SenderView> {
         const SizedBox(height: 8),
         DropdownButtonFormField<String>(
           initialValue: _selectedSourceId,
-          dropdownColor: const Color(0xFF161B22),
+          dropdownColor: const Color(0xFF141B2E),
           decoration: InputDecoration(
             prefixIcon: const Icon(Icons.monitor, color: Colors.blueAccent),
             filled: true,
-            fillColor: const Color(0xFF0D1117),
+            fillColor: const Color(0xFF0A0F1E),
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
             contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
           ),
@@ -922,7 +969,7 @@ class _SenderViewState extends State<SenderView> {
           decoration: BoxDecoration(
             color: (_availableSources.length > 1)
                 ? Colors.green.withValues(alpha: 0.15)
-                : const Color(0xFF161B22),
+                : const Color(0xFF141B2E),
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
               color: (_availableSources.length > 1)
@@ -982,10 +1029,10 @@ class _SenderViewState extends State<SenderView> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF161B22),
+        backgroundColor: const Color(0xFF141B2E),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF30363D)),
+          side: const BorderSide(color: Color(0x1FFFFFFF)),
         ),
         title: Row(
           children: const [

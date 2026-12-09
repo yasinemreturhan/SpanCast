@@ -1,15 +1,23 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+
 import '../core/airplay/airplay_service.dart';
 import '../core/discovery/discovery_service.dart';
 import '../core/protocol/models.dart';
+import '../core/protocol/pairing_link.dart';
 import '../core/server/signaling_server.dart';
 import '../core/storage/trust_store.dart';
+import '../core/utils/device_utils.dart';
 import '../core/webrtc/webrtc_manager.dart';
 import 'fullscreen_stream_view.dart';
+import 'update_dialog.dart';
+import 'widgets/app_theme.dart';
 
 class ActiveStreamTile {
   final String senderId;
@@ -19,12 +27,7 @@ class ActiveStreamTile {
   bool isMuted = false;
   double volume = 1.8; // Default 1.8 (180% boost for clear and loud playback)
 
-  ActiveStreamTile({
-    required this.senderId,
-    required this.name,
-    required this.renderer,
-    required this.webrtc,
-  });
+  ActiveStreamTile({required this.senderId, required this.name, required this.renderer, required this.webrtc});
 
   Future<void> setVolume(double newVolume) async {
     volume = newVolume.clamp(0.0, 3.0);
@@ -59,7 +62,10 @@ class ActiveStreamTile {
 }
 
 class ReceiverView extends StatefulWidget {
-  const ReceiverView({super.key});
+  /// TV layout: large type, remote (D-pad) navigation, no app bar above it.
+  final bool tvMode;
+
+  const ReceiverView({super.key, this.tvMode = false});
 
   @override
   State<ReceiverView> createState() => _ReceiverViewState();
@@ -71,7 +77,7 @@ class _ReceiverViewState extends State<ReceiverView> {
   String _pin = '------';
   List<String> _localIps = [];
   final Map<String, ActiveStreamTile> _tiles = {};
-  String? _focusedSenderId;
+  final Map<String, String> _senderNames = {};
 
   late final DiscoveryService _discovery;
   TrustStore? _trustStore;
@@ -80,6 +86,17 @@ class _ReceiverViewState extends State<ReceiverView> {
   String? _airPlaySender;
   String _airPlayName = 'SpanCast TV';
   StreamSubscription? _airPlaySub;
+
+  // Stream overlay (names, volume, fullscreen buttons) hides itself so the
+  // picture stays clean; any key press, tap or mouse move brings it back.
+  bool _overlayVisible = true;
+  Timer? _overlayTimer;
+  final FocusNode _streamFocus = FocusNode(debugLabel: 'stream');
+  final FocusNode _overlayFocus = FocusNode(debugLabel: 'stream-controls');
+  final FocusNode _firstActionFocus = FocusNode(debugLabel: 'first-action');
+  DateTime? _lastBackPress;
+
+  bool get _isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   @override
   void initState() {
@@ -92,30 +109,29 @@ class _ReceiverViewState extends State<ReceiverView> {
     _trustStore = await TrustStore.create();
     await _fetchLocalIps();
 
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    if (_isAndroid) {
       _initAirPlay();
     }
 
-    _server = SignalingServer(name: 'SpanCast-TV', requestedPort: 8788);
+    final name = DeviceUtils.deviceName;
+    _server = SignalingServer(name: name, requestedPort: 8788);
     await _server!.start();
 
     // Broadcast availability on LAN so sender devices automatically discover this receiver
     final primaryIp = _localIps.isNotEmpty ? _localIps.first : 'localhost';
-    _discovery.startBroadcasting(
-      name: 'SpanCast-TV',
-      port: 8788,
-      role: 'receiver',
-      id: '$primaryIp:8788',
-    );
+    _discovery.startBroadcasting(name: name, port: 8788, role: 'receiver', id: '$primaryIp:8788');
 
     // Connect local controller socket as receiver role
     try {
       final ws = await WebSocket.connect('ws://127.0.0.1:${_server!.port}/ws?role=receiver');
       _receiverSocket = ws;
 
-      ws.listen(_handleReceiverMessage, onDone: () {
-        if (mounted) setState(() => _tiles.clear());
-      });
+      ws.listen(
+        _handleReceiverMessage,
+        onDone: () {
+          if (mounted) setState(() => _tiles.clear());
+        },
+      );
     } catch (e) {
       debugPrint('Receiver WS error: $e');
     }
@@ -160,10 +176,7 @@ class _ReceiverViewState extends State<ReceiverView> {
 
   Future<void> _fetchLocalIps() async {
     try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLoopback: false,
-      );
+      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4, includeLoopback: false);
       final ips = <String>[];
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
@@ -185,6 +198,7 @@ class _ReceiverViewState extends State<ReceiverView> {
       final senderId = msg.from;
       final senderName = msg.name ?? 'Cihaz';
       if (senderId != null) {
+        _senderNames[senderId] = senderName;
         _trustStore?.addTrustedDevice(senderId, senderName);
       }
     } else if (msg.type == 'offer') {
@@ -199,7 +213,7 @@ class _ReceiverViewState extends State<ReceiverView> {
 
       final tile = ActiveStreamTile(
         senderId: senderId,
-        name: 'Kaynak ($senderId)',
+        name: _senderNames[senderId] ?? 'Cihaz',
         renderer: renderer,
         webrtc: webrtc,
       );
@@ -207,15 +221,17 @@ class _ReceiverViewState extends State<ReceiverView> {
       final answer = await webrtc.handleOffer(
         payload,
         (candidate) {
-          _receiverSocket?.add(SignalMessage(
-            type: 'ice',
-            to: senderId,
-            payload: {
-              'candidate': candidate.candidate,
-              'sdpMid': candidate.sdpMid,
-              'sdpMLineIndex': candidate.sdpMLineIndex,
-            },
-          ).encode());
+          _receiverSocket?.add(
+            SignalMessage(
+              type: 'ice',
+              to: senderId,
+              payload: {
+                'candidate': candidate.candidate,
+                'sdpMid': candidate.sdpMid,
+                'sdpMLineIndex': candidate.sdpMLineIndex,
+              },
+            ).encode(),
+          );
         },
         (stream) {
           if (renderer.srcObject != stream) {
@@ -240,13 +256,13 @@ class _ReceiverViewState extends State<ReceiverView> {
         setState(() {
           _tiles[senderId] = tile;
         });
+        _showOverlay();
+        _focusAfterFrame(_streamFocus);
       }
 
-      _receiverSocket?.add(SignalMessage(
-        type: 'answer',
-        to: senderId,
-        payload: {'sdp': answer.sdp, 'type': answer.type},
-      ).encode());
+      _receiverSocket?.add(
+        SignalMessage(type: 'answer', to: senderId, payload: {'sdp': answer.sdp, 'type': answer.type}).encode(),
+      );
     } else if (msg.type == 'ice') {
       final senderId = msg.from;
       if (senderId != null && _tiles.containsKey(senderId)) {
@@ -258,10 +274,17 @@ class _ReceiverViewState extends State<ReceiverView> {
       if (senderId != null && _tiles.containsKey(senderId)) {
         final tile = _tiles.remove(senderId);
         await tile?.dispose();
-        if (_focusedSenderId == senderId) _focusedSenderId = null;
         if (mounted) setState(() {});
+        if (_tiles.isEmpty && widget.tvMode) _focusAfterFrame(_firstActionFocus);
       }
     }
+  }
+
+  /// Moves remote focus after the next frame, once the target widget exists.
+  void _focusAfterFrame(FocusNode node) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && node.context != null) node.requestFocus();
+    });
   }
 
   void _regeneratePin() {
@@ -273,50 +296,116 @@ class _ReceiverViewState extends State<ReceiverView> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF161B22),
-        title: const Text('🔒 Güvenilen Cihazlar', style: TextStyle(color: Colors.white)),
+        backgroundColor: AppColors.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: const Text('Güvenilen Cihazlar', style: TextStyle(color: Colors.white)),
         content: SizedBox(
-          width: 400,
+          width: 420,
           child: trusted.isEmpty
-            ? const Padding(
-                padding: EdgeInsets.symmetric(vertical: 20),
-                child: Text('Henüz kayıtlı güvenilen cihaz yok.', style: TextStyle(color: Colors.grey)),
-              )
-            : ListView.separated(
-                shrinkWrap: true,
-                itemCount: trusted.length,
-                separatorBuilder: (context, index) => const Divider(color: Colors.white12),
-                itemBuilder: (_, i) {
-                  final item = trusted[i];
-                  return ListTile(
-                    leading: const Icon(Icons.verified_user, color: Colors.cyanAccent),
-                    title: Text(item['name'] ?? 'Cihaz', style: const TextStyle(color: Colors.white)),
-                    subtitle: Text('Token: ${item['token']?.substring(0, 10)}...', style: const TextStyle(color: Colors.grey, fontSize: 12)),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-                      onPressed: () async {
-                        await _trustStore?.revokeTrustedDevice(item['token'] ?? '');
-                        if (!context.mounted) return;
-                        Navigator.pop(ctx);
-                        _showTrustedDevicesDialog();
-                      },
-                    ),
-                  );
-                },
-              ),
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 20),
+                  child: Text(
+                    'Henüz kayıtlı cihaz yok. Bir kez kodla bağlanan cihaz bir dahaki sefere kod sormadan bağlanır.',
+                    style: TextStyle(color: AppColors.textMuted),
+                  ),
+                )
+              : ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: trusted.length,
+                  separatorBuilder: (context, index) => const Divider(color: Colors.white12),
+                  itemBuilder: (_, i) {
+                    final item = trusted[i];
+                    return ListTile(
+                      leading: const Icon(Icons.verified_user, color: AppColors.accent),
+                      title: Text(item['name'] ?? 'Cihaz', style: const TextStyle(color: Colors.white)),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline, color: AppColors.danger),
+                        tooltip: 'Kaldır',
+                        onPressed: () async {
+                          await _trustStore?.revokeTrustedDevice(item['token'] ?? '');
+                          if (!ctx.mounted) return;
+                          Navigator.pop(ctx);
+                          _showTrustedDevicesDialog();
+                        },
+                      ),
+                    );
+                  },
+                ),
         ),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Kapat', style: TextStyle(color: Colors.cyanAccent)),
+            child: const Text('Kapat', style: TextStyle(color: AppColors.accent)),
           ),
         ],
       ),
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // Stream overlay handling
+  // ---------------------------------------------------------------------------
+
+  void _showOverlay() {
+    _overlayTimer?.cancel();
+    if (!_overlayVisible && mounted) setState(() => _overlayVisible = true);
+    _overlayTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      setState(() => _overlayVisible = false);
+      // Pull focus back from the (now hidden) buttons so the next key press
+      // only reveals the overlay again.
+      _streamFocus.requestFocus();
+    });
+  }
+
+  KeyEventResult _onStreamKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.goBack || key == LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored; // handled by PopScope
+    }
+    if (!_overlayVisible) {
+      _showOverlay();
+      // First press only reveals the controls and puts the remote focus on them.
+      _focusAfterFrame(_overlayFocus);
+      return KeyEventResult.handled;
+    }
+    if (_streamFocus.hasPrimaryFocus) {
+      // Controls are visible but nothing inside them is focused yet.
+      _showOverlay();
+      _overlayFocus.requestFocus();
+      return KeyEventResult.handled;
+    }
+    _showOverlay();
+    return KeyEventResult.ignored;
+  }
+
+  void _onBackWhileStreaming() {
+    if (!_overlayVisible) {
+      _showOverlay();
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastBackPress != null && now.difference(_lastBackPress!) < const Duration(seconds: 2)) {
+      SystemNavigator.pop();
+      return;
+    }
+    _lastBackPress = now;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Yayını kapatıp çıkmak için Geri tuşuna tekrar basın'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    _overlayTimer?.cancel();
+    _streamFocus.dispose();
+    _overlayFocus.dispose();
+    _firstActionFocus.dispose();
     _airPlaySub?.cancel();
     _discovery.dispose();
     _receiverSocket?.close();
@@ -325,242 +414,319 @@ class _ReceiverViewState extends State<ReceiverView> {
       tile.dispose();
     }
     _tiles.clear();
+    DeviceUtils.setKeepScreenOn(false);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_tiles.isNotEmpty) {
-      return Scaffold(
-        backgroundColor: Colors.black,
-        body: Stack(
-          children: [
-            _buildStreamGrid(),
-            Positioned(
-              top: 24,
-              left: 24,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.75),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: Colors.greenAccent),
-                ),
+    // Keep the TV awake (no screensaver) for as long as something is shown.
+    DeviceUtils.setKeepScreenOn(_tiles.isNotEmpty);
+
+    if (_tiles.isNotEmpty) return _buildStreaming();
+    return _buildIdle();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Idle screen: "ready to receive"
+  // ---------------------------------------------------------------------------
+
+  Widget _buildIdle() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 820;
+        final hPad = widget.tvMode ? 48.0 : (wide ? 32.0 : 16.0);
+
+        final info = _buildPairingPanel(wide: wide);
+        final help = _buildHelpPanel();
+        final actions = _buildActions();
+
+        final Widget body;
+        if (wide) {
+          body = Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (widget.tvMode) ...[
+                const Align(alignment: Alignment.centerLeft, child: AppLogo(size: 24)),
+                const SizedBox(height: 16),
+              ],
+              IntrinsicHeight(
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Icon(Icons.circle, color: Colors.greenAccent, size: 10),
-                    const SizedBox(width: 8),
+                    Expanded(flex: 11, child: info),
+                    const SizedBox(width: 24),
+                    Expanded(flex: 9, child: help),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              actions,
+            ],
+          );
+        } else {
+          body = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [info, const SizedBox(height: 16), actions, const SizedBox(height: 16), help],
+          );
+        }
+
+        return Center(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.symmetric(horizontal: hPad, vertical: widget.tvMode ? 24 : 16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: wide ? 1100 : 560),
+              child: body,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPairingPanel({required bool wide}) {
+    final ip = _localIps.isNotEmpty ? _localIps.first : null;
+    return AppPanel(
+      padding: EdgeInsets.all(wide ? 26 : 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: AppColors.success.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(30),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.circle, color: AppColors.success, size: 10),
+                SizedBox(width: 8),
+                Text(
+                  'Hazır · Bağlantı bekleniyor',
+                  style: TextStyle(color: AppColors.success, fontWeight: FontWeight.w600, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            'Bu ekrana yansıtın',
+            style: TextStyle(color: Colors.white, fontSize: wide ? 32 : 26, fontWeight: FontWeight.w800, height: 1.1),
+          ),
+          const SizedBox(height: 8),
+          Text.rich(
+            TextSpan(
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 16),
+              children: [
+                const TextSpan(text: 'Ağda görünen ad: '),
+                TextSpan(
+                  text: DeviceUtils.deviceName,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          const Text(
+            'EŞLEŞME KODU',
+            style: TextStyle(color: AppColors.textMuted, fontSize: 12, letterSpacing: 2.5, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 10),
+          _PinDisplay(pin: _pin, large: wide),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              const Icon(Icons.wifi, color: AppColors.textMuted, size: 18),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  ip != null ? 'Elle bağlanmak için adres: $ip:8788' : 'Ağ adresi alınıyor…',
+                  style: const TextStyle(color: AppColors.textMuted, fontSize: 14),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQr() {
+    final ip = _localIps.isNotEmpty ? _localIps.first : null;
+    final ready = ip != null && RegExp(r'^\d{6}$').hasMatch(_pin);
+    const size = 120.0;
+    return Container(
+      width: size,
+      height: size,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
+      child: ready
+          ? QrImageView(
+              data: PairingLink(host: '$ip:8788', pin: _pin, name: DeviceUtils.deviceName).encode(),
+              padding: EdgeInsets.zero,
+              backgroundColor: Colors.white,
+            )
+          : const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+    );
+  }
+
+  Widget _buildHelpPanel() {
+    final name = DeviceUtils.deviceName;
+    return AppPanel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'Nasıl bağlanırım?',
+            style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              _buildQr(),
+              const SizedBox(width: 18),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Text(
-                      '${_tiles.length} Kaynak Yayında',
-                      style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                      'En kolayı: QR okutun',
+                      style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+                    ),
+                    SizedBox(height: 6),
+                    Text(
+                      'Telefonda SpanCast\'i açıp "QR Okut"a dokunun. Kod yazmanıza gerek yok.',
+                      style: TextStyle(color: Colors.white70, fontSize: 14, height: 1.35),
                     ),
                   ],
                 ),
               ),
-            ),
-            if (_focusedSenderId != null)
-              Positioned(
-                top: 24,
-                right: 24,
-                child: ElevatedButton.icon(
-                  onPressed: () => setState(() => _focusedSenderId = null),
-                  icon: const Icon(Icons.grid_view, size: 16),
-                  label: const Text('Bölünmüş Ekrana Dön'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.black87,
-                    foregroundColor: Colors.white,
-                    side: const BorderSide(color: Colors.white30),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
-
-    final ipDisplay = _localIps.isNotEmpty ? _localIps.first : '192.168.x.x';
-
-    return Center(
-      child: SingleChildScrollView(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 550),
-          child: Card(
-            color: const Color(0xFF161B22),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-              side: const BorderSide(color: Color(0xFF30363D)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(32),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.tv, size: 54, color: Colors.cyanAccent),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Bu Ekran Alıcı Olarak Hazır',
-                    style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Gönderen cihazlar ağda bu ekranı otomatik görebilir veya adresi girebilir:',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.grey[400], fontSize: 14),
-                  ),
-                  const SizedBox(height: 24),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0D1117),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.3)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.wifi, color: Colors.cyanAccent, size: 18),
-                        const SizedBox(width: 8),
-                        Text(
-                          '$ipDisplay:8788',
-                          style: const TextStyle(color: Colors.cyanAccent, fontSize: 16, fontWeight: FontWeight.bold),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 28),
-                  Text(
-                    'EŞLEŞME KODU',
-                    style: TextStyle(color: Colors.grey[500], fontSize: 12, letterSpacing: 2, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF21262D),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: Text(
-                      _pin,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 38,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 10,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            'Ya da listeden "$name" seçip 6 haneli kodu girin (aynı Wi-Fi).',
+            style: const TextStyle(color: AppColors.textMuted, fontSize: 13, height: 1.35),
+          ),
+          if (_isAndroid) ...[
+            const SizedBox(height: 6),
+            const Divider(color: Colors.white12),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Icon(Icons.airplay, color: _airPlayRunning ? AppColors.accentAlt : AppColors.textMuted, size: 22),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      OutlinedButton.icon(
-                        onPressed: _regeneratePin,
-                        icon: const Icon(Icons.refresh, size: 18),
-                        label: const Text('Yeni Kod Üret'),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white70,
-                          side: const BorderSide(color: Colors.white24),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
+                      const Text(
+                        'Mac / iPhone (AirPlay)',
+                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 15),
                       ),
-                      const SizedBox(width: 12),
-                      OutlinedButton.icon(
-                        onPressed: _showTrustedDevicesDialog,
-                        icon: const Icon(Icons.security, size: 18, color: Colors.cyanAccent),
-                        label: const Text('Güvenilen Cihazlar', style: TextStyle(color: Colors.cyanAccent)),
-                        style: OutlinedButton.styleFrom(
-                          side: BorderSide(color: Colors.cyanAccent.withValues(alpha: 0.4)),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      const SizedBox(height: 2),
+                      Text(
+                        !_airPlayRunning
+                            ? 'Kapalı'
+                            : (_airPlaySender != null
+                                  ? 'Yansıtılıyor: $_airPlaySender'
+                                  : 'Ekran Yansıtma → "$_airPlayName"'),
+                        style: TextStyle(
+                          color: _airPlayRunning ? AppColors.textMuted : AppColors.warning,
+                          fontSize: 13,
                         ),
                       ),
                     ],
                   ),
-                  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
-                    const SizedBox(height: 24),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF0D1726),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: _airPlayRunning ? Colors.blueAccent.withValues(alpha: 0.5) : Colors.white12,
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.airplay,
-                                color: _airPlayRunning ? Colors.blueAccent : Colors.grey,
-                                size: 24,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      'AirPlay 2. Ekran Alıcısı (Mac Destekli)',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      _airPlayRunning
-                                          ? (_airPlaySender != null
-                                              ? 'Yansıtılıyor: $_airPlaySender'
-                                              : 'Aktif • Mac Bekleniyor ("$_airPlayName")')
-                                          : 'Kapalı',
-                                      style: TextStyle(
-                                        color: _airPlayRunning
-                                            ? (_airPlaySender != null ? Colors.cyanAccent : Colors.greenAccent)
-                                            : Colors.grey,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              Switch(
-                                value: _airPlayRunning,
-                                onChanged: _toggleAirPlay,
-                                activeThumbColor: Colors.blueAccent,
-                              ),
-                            ],
-                          ),
-                          if (_airPlayRunning) ...[
-                            const SizedBox(height: 10),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: Colors.blueAccent.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Row(
-                                children: [
-                                  Icon(Icons.info_outline, size: 16, color: Colors.blueAccent),
-                                  SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      "Mac'inizde: Kontrol Merkezi -> Ekran Yansıtma -> 'SpanCast TV' seçin ve 'Ayrı Ekran Olarak Kullan'a tıklayın.",
-                                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ],
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActions() {
+    final s = widget.tvMode ? 1.1 : 1.0;
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 14,
+      runSpacing: 12,
+      children: [
+        TvButton(
+          icon: Icons.refresh,
+          label: 'Yeni Kod',
+          onPressed: _regeneratePin,
+          autofocus: widget.tvMode,
+          focusNode: _firstActionFocus,
+          scale: s,
+        ),
+        TvButton(
+          icon: Icons.verified_user_outlined,
+          label: 'Güvenilen Cihazlar',
+          onPressed: _showTrustedDevicesDialog,
+          scale: s,
+        ),
+        if (_isAndroid)
+          TvButton(
+            icon: _airPlayRunning ? Icons.airplay : Icons.airplay_outlined,
+            label: _airPlayRunning ? 'AirPlay: Açık' : 'AirPlay: Kapalı',
+            onPressed: () => _toggleAirPlay(!_airPlayRunning),
+            scale: s,
+          ),
+        if (widget.tvMode)
+          TvButton(
+            icon: Icons.system_update_alt,
+            label: 'Güncelle',
+            onPressed: () => UpdateDialog.check(context, showIfLatest: true),
+            scale: s,
+          ),
+      ],
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Streaming screen
+  // ---------------------------------------------------------------------------
+
+  Widget _buildStreaming() {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _onBackWhileStreaming();
+      },
+      child: Focus(
+        focusNode: _streamFocus,
+        autofocus: true,
+        onKeyEvent: _onStreamKey,
+        child: MouseRegion(
+          onHover: (_) => _showOverlay(),
+          child: Listener(
+            onPointerDown: (_) => _showOverlay(),
+            child: ColoredBox(
+              color: Colors.black,
+              child: Stack(
+                children: [
+                  Positioned.fill(child: _buildStreamGrid()),
+                  Positioned(
+                    top: 20,
+                    left: 20,
+                    child: _autoHide(
+                      _Pill(
+                        icon: Icons.circle,
+                        iconColor: AppColors.success,
+                        text: _tiles.length == 1
+                            ? '${_tiles.values.first.name} yayında'
+                            : '${_tiles.length} kaynak yayında',
                       ),
                     ),
-                  ],
+                  ),
                 ],
               ),
             ),
@@ -570,24 +736,30 @@ class _ReceiverViewState extends State<ReceiverView> {
     );
   }
 
+  Widget _autoHide(Widget child) {
+    return IgnorePointer(
+      ignoring: !_overlayVisible,
+      child: ExcludeFocus(
+        excluding: !_overlayVisible,
+        child: AnimatedOpacity(
+          opacity: _overlayVisible ? 1 : 0,
+          duration: const Duration(milliseconds: 250),
+          child: child,
+        ),
+      ),
+    );
+  }
+
   Widget _buildStreamGrid() {
     final tileList = _tiles.values.toList();
 
-    // If a single tile is focused, show it full-screen
-    if (_focusedSenderId != null && _tiles.containsKey(_focusedSenderId)) {
-      final tile = _tiles[_focusedSenderId]!;
-      return _buildTileWrapper(tile, isFullscreen: true);
-    }
-
     if (tileList.length == 1) {
-      return _buildTileWrapper(tileList.first, isFullscreen: false);
+      return _buildTile(tileList.first, single: true);
     }
 
     // 2 senders: split horizontally
     if (tileList.length == 2) {
-      return Row(
-        children: tileList.map((t) => Expanded(child: _buildTileWrapper(t, isFullscreen: false))).toList(),
-      );
+      return Row(children: tileList.map((t) => Expanded(child: _buildTile(t, single: false))).toList());
     }
 
     // 3 or 4 senders: 2x2 grid
@@ -596,19 +768,16 @@ class _ReceiverViewState extends State<ReceiverView> {
         Expanded(
           child: Row(
             children: [
-              Expanded(child: _buildTileWrapper(tileList[0], isFullscreen: false)),
-              Expanded(child: _buildTileWrapper(tileList[1], isFullscreen: false)),
+              Expanded(child: _buildTile(tileList[0], single: false)),
+              Expanded(child: _buildTile(tileList[1], single: false)),
             ],
           ),
         ),
         Expanded(
           child: Row(
             children: [
-              Expanded(child: _buildTileWrapper(tileList[2], isFullscreen: false)),
-              if (tileList.length > 3)
-                Expanded(child: _buildTileWrapper(tileList[3], isFullscreen: false))
-              else
-                const Spacer(),
+              Expanded(child: _buildTile(tileList[2], single: false)),
+              if (tileList.length > 3) Expanded(child: _buildTile(tileList[3], single: false)) else const Spacer(),
             ],
           ),
         ),
@@ -629,15 +798,14 @@ class _ReceiverViewState extends State<ReceiverView> {
     );
   }
 
-  Widget _buildTileWrapper(ActiveStreamTile tile, {required bool isFullscreen}) {
+  Widget _buildTile(ActiveStreamTile tile, {required bool single}) {
     final hasAudio = tile.renderer.srcObject?.getAudioTracks().isNotEmpty ?? false;
 
     return Container(
-      margin: isFullscreen ? EdgeInsets.zero : const EdgeInsets.all(4),
+      margin: single ? EdgeInsets.zero : const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: const Color(0xFF111827),
-        borderRadius: isFullscreen ? BorderRadius.zero : BorderRadius.circular(12),
-        border: isFullscreen ? null : Border.all(color: Colors.white24),
+        color: Colors.black,
+        borderRadius: single ? BorderRadius.zero : BorderRadius.circular(10),
       ),
       clipBehavior: Clip.antiAlias,
       child: Stack(
@@ -645,167 +813,150 @@ class _ReceiverViewState extends State<ReceiverView> {
           GestureDetector(
             onDoubleTap: () => _openFullscreen(tile),
             child: Center(
-              child: RTCVideoView(
-                tile.renderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-              ),
+              child: RTCVideoView(tile.renderer, objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain),
             ),
           ),
-          Positioned(
-            top: 12,
-            left: 12,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.cast_connected, color: Colors.cyanAccent, size: 14),
-                      const SizedBox(width: 6),
-                      Text(
-                        tile.name,
-                        style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: (hasAudio && !tile.isMuted)
-                        ? Colors.green.withValues(alpha: 0.3)
-                        : Colors.orange.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: (hasAudio && !tile.isMuted) ? Colors.greenAccent : Colors.orangeAccent,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        (hasAudio && !tile.isMuted) ? Icons.volume_up : Icons.volume_off,
-                        color: (hasAudio && !tile.isMuted) ? Colors.greenAccent : Colors.orangeAccent,
-                        size: 14,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        !hasAudio
-                            ? 'Ses Yok'
-                            : (tile.isMuted ? 'Sessiz' : 'Ses %${(tile.volume * 100).toInt()}'),
-                        style: TextStyle(
-                          color: (hasAudio && !tile.isMuted) ? Colors.greenAccent : Colors.orangeAccent,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+          if (!single)
+            Positioned(
+              top: 12,
+              left: 12,
+              child: _autoHide(_Pill(icon: Icons.cast_connected, iconColor: AppColors.accent, text: tile.name)),
             ),
-          ),
           Positioned(
-            top: 12,
-            right: 12,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (hasAudio) ...[
-                  Container(
-                    margin: const EdgeInsets.only(right: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.7),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Tooltip(
-                      message: 'Ses Seviyesi (Tıkla: Değiştir)',
-                      child: TextButton(
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          minimumSize: Size.zero,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        onPressed: () async {
-                          double nextVol;
-                          if (tile.volume < 1.0) {
-                            nextVol = 1.0;
-                          } else if (tile.volume < 1.5) {
-                            nextVol = 1.5;
-                          } else if (tile.volume < 2.0) {
-                            nextVol = 2.0;
-                          } else if (tile.volume < 2.5) {
-                            nextVol = 2.5;
-                          } else {
-                            nextVol = 0.8;
-                          }
-                          await tile.setVolume(nextVol);
-                          if (mounted) setState(() {});
-                        },
-                        child: Text(
-                          '%${(tile.volume * 100).toInt()}',
-                          style: const TextStyle(
-                            color: Colors.cyanAccent,
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Container(
-                    margin: const EdgeInsets.only(right: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.7),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: IconButton(
-                      icon: Icon(
-                        tile.isMuted ? Icons.volume_off : Icons.volume_up,
-                        color: tile.isMuted ? Colors.redAccent : Colors.cyanAccent,
-                        size: 20,
-                      ),
+            bottom: 20,
+            right: 20,
+            child: _autoHide(
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (hasAudio) ...[
+                    _OverlayIconButton(
+                      icon: tile.isMuted ? Icons.volume_off : Icons.volume_up,
+                      color: tile.isMuted ? AppColors.danger : Colors.white,
                       tooltip: tile.isMuted ? 'Sesi Aç' : 'Sesi Kapat',
                       onPressed: () async {
                         await tile.toggleMute();
                         if (mounted) setState(() {});
+                        _showOverlay();
                       },
                     ),
+                    const SizedBox(width: 10),
+                  ],
+                  _OverlayIconButton(
+                    icon: Icons.fullscreen,
+                    color: Colors.white,
+                    tooltip: 'Tam Ekran',
+                    focusNode: identical(tile, _tiles.values.first) ? _overlayFocus : null,
+                    onPressed: () => _openFullscreen(tile),
                   ),
                 ],
-                Container(
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: IconButton(
-                    icon: Icon(
-                      isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                    tooltip: isFullscreen ? 'Bölünmüş Ekrana Dön' : 'Tam Ekran Yap',
-                    onPressed: () {
-                      if (isFullscreen) {
-                        setState(() => _focusedSenderId = null);
-                      } else {
-                        _openFullscreen(tile);
-                      }
-                    },
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Small widgets
+// -----------------------------------------------------------------------------
+
+class _PinDisplay extends StatelessWidget {
+  final String pin;
+  final bool large;
+  const _PinDisplay({required this.pin, required this.large});
+
+  @override
+  Widget build(BuildContext context) {
+    final digits = pin.split('');
+    final box = large ? 62.0 : 46.0;
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: large ? 10 : 6,
+        children: [
+          for (final d in digits)
+            Container(
+              width: box,
+              height: box * 1.1,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: AppColors.surfaceHigh,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.accent.withValues(alpha: 0.35)),
+              ),
+              child: Text(
+                d,
+                style: TextStyle(color: Colors.white, fontSize: large ? 38 : 28, fontWeight: FontWeight.w800),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Pill extends StatelessWidget {
+  final IconData icon;
+  final Color iconColor;
+  final String text;
+  const _Pill({required this.icon, required this.iconColor, required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.65), borderRadius: BorderRadius.circular(30)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: iconColor, size: 10),
+          const SizedBox(width: 8),
+          Text(
+            text,
+            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Round translucent button that shows a clear ring when focused with a remote.
+class _OverlayIconButton extends StatelessWidget {
+  final IconData icon;
+  final Color color;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final FocusNode? focusNode;
+
+  const _OverlayIconButton({
+    required this.icon,
+    required this.color,
+    required this.tooltip,
+    required this.onPressed,
+    this.focusNode,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      icon: Icon(icon, color: color, size: 26),
+      tooltip: tooltip,
+      onPressed: onPressed,
+      focusNode: focusNode,
+      style: ButtonStyle(
+        backgroundColor: WidgetStatePropertyAll(Colors.black.withValues(alpha: 0.6)),
+        padding: const WidgetStatePropertyAll(EdgeInsets.all(14)),
+        side: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.focused)
+              ? const BorderSide(color: AppColors.accent, width: 3)
+              : BorderSide.none,
+        ),
       ),
     );
   }
