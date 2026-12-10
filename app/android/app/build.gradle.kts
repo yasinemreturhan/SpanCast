@@ -1,8 +1,27 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// Release signing: SpanCast is always signed with the same key so updates
+// install over each other. key.properties is looked up in android/ first and
+// then in ~/.android-keys/spancast/ (backup location). Both are git-ignored.
+val releaseKeyProps: Properties? = listOf(
+    rootProject.file("key.properties"),
+    File(System.getProperty("user.home"), ".android-keys/spancast/key.properties"),
+).firstOrNull { it.exists() }?.let { file ->
+    Properties().apply {
+        file.inputStream().use { load(it) }
+        // storeFile is relative to the key.properties location
+        val store = File(getProperty("storeFile"))
+        setProperty("storeFile", (if (store.isAbsolute) store else File(file.parentFile, store.path)).absolutePath)
+    }
+}
+
 
 android {
     namespace = "app.doscreen.doscreen"
@@ -29,11 +48,20 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (releaseKeyProps != null) {
+            create("release") {
+                storeFile = file(releaseKeyProps.getProperty("storeFile"))
+                storePassword = releaseKeyProps.getProperty("storePassword")
+                keyAlias = releaseKeyProps.getProperty("keyAlias")
+                keyPassword = releaseKeyProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -60,4 +88,13 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+// No silent fallback to the debug key for release builds: a differently signed
+// APK cannot update existing installs. Debug builds (CI) are not affected.
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any { it.project == project && it.name.contains("Release") && (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package")) }
+    if (wantsRelease && releaseKeyProps == null) {
+        throw GradleException("Release key not found: put key.properties in android/ or ~/.android-keys/spancast/")
+    }
 }

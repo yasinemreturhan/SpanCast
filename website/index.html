@@ -189,6 +189,19 @@
       color: var(--text-muted);
     }
 
+    .notice {
+      max-width: 720px;
+      margin: 22px auto 0;
+      padding: 14px 18px;
+      border-radius: 14px;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.08);
+      color: #fde68a;
+      font-size: 14px;
+      line-height: 1.5;
+      text-align: left;
+    }
+
     /* Cards Grid */
     .grid {
       display: grid;
@@ -278,7 +291,7 @@
         <img src="/logo.svg" alt="SpanCast Logo">
         <span>SpanCast</span>
       </a>
-      <span class="badge">v0.1.0 Alpha</span>
+      <span class="badge">v0.2.0</span>
     </div>
   </header>
 
@@ -303,6 +316,10 @@
         </a>
       </div>
       <div class="meta-info">Google TV / Android TV / Android Telefon / Windows 10 & 11 / macOS (Apple Silicon & Intel)</div>
+      <div class="notice">
+        <strong>v0.2.0 yenilikleri:</strong> sadeleşen TV ekranı, QR kodla tek dokunuşla bağlanma, yayın sırasında TV ekran koruyucusunun açılmaması, kumandayla ses ayarı.<br>
+        <strong>Önemli (Android):</strong> v0.1.0 kurulu ise önce eski SpanCast'i kaldırıp bu sürümü kurun. Uygulama yeni bir imzaya geçti; bundan sonraki güncellemeler doğrudan üzerine kurulur.
+      </div>
     </section>
 
     <div class="grid">
@@ -360,15 +377,15 @@
         <div style="background: rgba(255,255,255,0.03); padding: 22px; border-radius: 14px; border: 1px solid var(--border);">
           <h3 style="color: var(--primary-light); margin-bottom: 12px;">📺 Google TV / Android TV</h3>
           <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 10px;">1. <code>SpanCast.apk</code> dosyasını indirin ve TV'nize kurun (Send Files to TV veya ADB ile).</p>
-          <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 10px;">2. TV'de SpanCast'i açın ve <strong>"Alıcı Modu"</strong>nda bırakın.</p>
-          <p style="font-size: 14px; color: var(--text-muted);">3. TV ekranındaki 6 haneli PIN ve IP ile bilgisayarınızdan veya telefonunuzdan bağlanın.</p>
+          <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 10px;">2. TV'de SpanCast'i açın: ekranda QR kod ve 6 haneli eşleşme kodu görünür.</p>
+          <p style="font-size: 14px; color: var(--text-muted);">3. Telefonda SpanCast &rarr; <strong>"QR Okut ve Bağlan"</strong> ile QR'ı okutun; ya da listeden TV'yi seçip kodu girin.</p>
         </div>
 
         <div style="background: rgba(255,255,255,0.03); padding: 22px; border-radius: 14px; border: 1px solid var(--border);">
           <h3 style="color: #60a5fa; margin-bottom: 12px;">💻 Windows PC (Gönderici / 2. Ekran)</h3>
           <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 10px;">1. <code>SpanCast-Windows-x64.zip</code> dosyasını indirip bir klasöre çıkartın.</p>
           <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 10px;">2. <code>spancast.exe</code> uygulamasını çalıştırın.</p>
-          <p style="font-size: 14px; color: var(--text-muted);">3. <strong>"Gönderici"</strong> sekmesinde TV otomatik gözükür. TV'yi 2. monitör yapmak için Windows ekran ayarlarından "Genişlet"i açıp Ekran 2'yi seçin.</p>
+          <p style="font-size: 14px; color: var(--text-muted);">3. <strong>"Ekranımı Paylaş"</strong> bölümünde TV otomatik gözükür. TV'yi 2. monitör yapmak için Windows ekran ayarlarından "Genişlet"i açıp Ekran 2'yi seçin.</p>
         </div>
 
         <div style="background: rgba(255,255,255,0.03); padding: 22px; border-radius: 14px; border: 1px solid var(--border);">

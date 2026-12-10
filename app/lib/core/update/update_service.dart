@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -43,11 +44,31 @@ class AppUpdateInfo {
 }
 
 class UpdateService {
-  static const int currentVersionCode = 1;
-  static const String currentVersionName = '0.1.0';
+  static const int currentVersionCode = 2;
+  static const String currentVersionName = '0.2.0';
 
   static const String updateCheckUrl = 'https://spancast.yasinemreturhan.com/version.json';
   static const MethodChannel _channel = MethodChannel('app.spancast/updater');
+
+  static String? _platformKey() {
+    if (kIsWeb) return null;
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isWindows) return 'windows';
+    if (Platform.isMacOS) return 'macos';
+    if (Platform.isLinux) return 'linux';
+    return null;
+  }
+
+  /// version.json may carry per-platform entries, e.g.
+  /// `"platforms": {"macos": {"version": "0.1.0", "versionCode": 1}}`, so a
+  /// platform whose build was not refreshed is not offered an "update" to the
+  /// same old file. Fields of the matching entry override the top-level ones.
+  @visibleForTesting
+  static Map<String, dynamic> platformView(Map<String, dynamic> json, String? platform) {
+    final platforms = json['platforms'];
+    if (platform == null || platforms is! Map || platforms[platform] is! Map) return json;
+    return {...json, ...Map<String, dynamic>.from(platforms[platform] as Map)};
+  }
 
   /// Checks the remote server for any newer version of SpanCast.
   static Future<AppUpdateInfo?> checkForUpdate() async {
@@ -60,7 +81,7 @@ class UpdateService {
       if (response.statusCode == 200) {
         final body = await response.transform(utf8.decoder).join();
         final json = jsonDecode(body) as Map<String, dynamic>;
-        final info = AppUpdateInfo.fromJson(json);
+        final info = AppUpdateInfo.fromJson(platformView(json, _platformKey()));
 
         if (info.versionCode > currentVersionCode) {
           return info;
@@ -106,9 +127,7 @@ class UpdateService {
     await sink.close();
 
     if (Platform.isAndroid) {
-      await _channel.invokeMethod('installApk', {
-        'filePath': targetFile.path,
-      });
+      await _channel.invokeMethod('installApk', {'filePath': targetFile.path});
     }
   }
 }
