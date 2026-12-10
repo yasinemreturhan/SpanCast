@@ -44,8 +44,8 @@ class AppUpdateInfo {
 }
 
 class UpdateService {
-  static const int currentVersionCode = 6;
-  static const String currentVersionName = '0.2.4';
+  static const int currentVersionCode = 7;
+  static const String currentVersionName = '0.2.5';
 
   /// Can be pointed at a local test server with
   /// --dart-define=SPANCAST_UPDATE_URL=http://127.0.0.1:8099/version.json
@@ -162,29 +162,61 @@ class UpdateService {
       throw const UpdateException('Güncelleme paketi açılamadı.');
     }
 
-    final script = File('${workDir.path}\\apply_update.cmd');
+    // The copy runs in a PowerShell script once SpanCast has exited.
+    // Launch notes (measured on Windows 11): a *detached* powershell.exe does
+    // not start at all, and a detached cmd script using tasklist | find hung
+    // forever (v0.2.2-0.2.4). wscript runs PowerShell fully hidden; cmd is the
+    // fallback if Windows Script Host is disabled.
+    final script = File('${workDir.path}\\apply_update.ps1');
     await script.writeAsString(
       buildWindowsUpdateScript(pid: pid, sourceDir: extractDir.path, installDir: installDir.path),
     );
-    await Process.start('cmd', ['/c', script.path], mode: ProcessStartMode.detached, runInShell: false);
+    final launcher = File('${workDir.path}\\run_hidden.vbs');
+    await launcher.writeAsString(windowsHiddenLauncherVbs);
+    try {
+      await Process.start('wscript.exe', [launcher.path, script.path], mode: ProcessStartMode.detached);
+    } catch (_) {
+      await Process.start('cmd', [
+        '/c',
+        'powershell',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        script.path,
+      ], mode: ProcessStartMode.detached);
+    }
+    // Give the launcher a moment to start before this process disappears.
+    await Future.delayed(const Duration(milliseconds: 800));
     exit(0);
   }
 
-  /// Batch script that waits for the app to exit, copies the new files over
-  /// the install folder and starts the updated app.
+  /// Runs the PowerShell script given as its first argument with no window.
+  static const String windowsHiddenLauncherVbs =
+      'CreateObject("WScript.Shell").Run "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass '
+      '-WindowStyle Hidden -File """ & WScript.Arguments(0) & """", 0, False\r\n';
+
+  /// PowerShell script that waits (max 60 s) for the app to exit, copies the
+  /// new files over the install folder and starts the updated app. Only
+  /// in-process cmdlets are used, so no console window ever appears.
   @visibleForTesting
   static String buildWindowsUpdateScript({required int pid, required String sourceDir, required String installDir}) {
+    String q(String s) => "'${s.replaceAll("'", "''")}'";
     return [
-      '@echo off',
-      'chcp 65001 >nul',
-      ':wait',
-      'tasklist /FI "PID eq $pid" 2>nul | find "$pid" >nul',
-      'if not errorlevel 1 (',
-      '  timeout /t 1 /nobreak >nul',
-      '  goto wait',
-      ')',
-      'robocopy "$sourceDir" "$installDir" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
-      'start "" "$installDir\\SpanCast.exe"',
+      r"$ErrorActionPreference = 'SilentlyContinue'",
+      '\$src = ${q(sourceDir)}',
+      '\$dst = ${q(installDir)}',
+      'Wait-Process -Id $pid -Timeout 60',
+      'Stop-Process -Id $pid -Force',
+      'Start-Sleep -Milliseconds 500',
+      r'for ($i = 0; $i -lt 10; $i++) {',
+      r'  try { Copy-Item -Path (Join-Path $src "*") -Destination $dst -Recurse -Force -ErrorAction Stop; break }',
+      r'  catch { Start-Sleep -Seconds 1 }',
+      '}',
+      r'Start-Process -FilePath (Join-Path $dst "SpanCast.exe") -WorkingDirectory $dst',
       '',
     ].join('\r\n');
   }

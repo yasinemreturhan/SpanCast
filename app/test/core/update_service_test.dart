@@ -28,12 +28,19 @@ void main() {
       sourceDir: r'C:\Temp\spancast_update\new',
       installDir: r'D:\Apps\SpanCast',
     );
-    final lines = script.split('\r\n');
-    expect(lines.first, '@echo off');
-    expect(script, contains('PID eq 4242'));
-    expect(script, contains(r'robocopy "C:\Temp\spancast_update\new" "D:\Apps\SpanCast" /E'));
-    expect(script, contains(r'start "" "D:\Apps\SpanCast\SpanCast.exe"'));
-    // wait loop comes before the copy
-    expect(script.indexOf('goto wait'), lessThan(script.indexOf('robocopy')));
+    expect(script, contains(r"$src = 'C:\Temp\spancast_update\new'"));
+    expect(script, contains(r"$dst = 'D:\Apps\SpanCast'"));
+    expect(script, contains('Wait-Process -Id 4242 -Timeout 60'));
+    // never a console tool (cmd/tasklist/find/robocopy hung when detached)
+    expect(script, isNot(contains('tasklist')));
+    expect(script, isNot(contains('robocopy')));
+    // wait, then copy, then start the new exe
+    expect(script.indexOf('Wait-Process'), lessThan(script.indexOf('Copy-Item')));
+    expect(script.indexOf('Copy-Item'), lessThan(script.indexOf('SpanCast.exe')));
+  });
+
+  test('update script quotes paths with apostrophes', () {
+    final script = UpdateService.buildWindowsUpdateScript(pid: 1, sourceDir: r"C:\O'Neil\new", installDir: r'C:\x');
+    expect(script, contains(r"$src = 'C:\O''Neil\new'"));
   });
 }
