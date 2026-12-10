@@ -7,6 +7,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "speaker_mute.h"
+#include "virtual_screen.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -30,6 +31,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   speaker_mute::RecoverAfterCrash();
+  virtual_screen::RecoverAfterCrash();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   // Monitor list for the share screen. The ids are the raw EnumDisplayDevices
@@ -41,6 +43,30 @@ bool FlutterWindow::OnCreate() {
   display_channel_->SetMethodCallHandler(
       [](const flutter::MethodCall<flutter::EncodableValue>& call,
          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        if (call.method_name() == "virtualScreenStatus") {
+          auto s = virtual_screen::GetStatus();
+          flutter::EncodableMap m;
+          m[flutter::EncodableValue("installed")] = flutter::EncodableValue(s.installed);
+          m[flutter::EncodableValue("attached")] = flutter::EncodableValue(s.attached);
+          m[flutter::EncodableValue("id")] = flutter::EncodableValue(s.id);
+          result->Success(flutter::EncodableValue(m));
+          return;
+        }
+        if (call.method_name() == "attachVirtualScreen") {
+          int width = 1920, height = 1080;
+          if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto w = args->find(flutter::EncodableValue("width"));
+            auto h = args->find(flutter::EncodableValue("height"));
+            if (w != args->end() && std::holds_alternative<int>(w->second)) width = std::get<int>(w->second);
+            if (h != args->end() && std::holds_alternative<int>(h->second)) height = std::get<int>(h->second);
+          }
+          result->Success(flutter::EncodableValue(virtual_screen::Attach(width, height)));
+          return;
+        }
+        if (call.method_name() == "detachVirtualScreen") {
+          result->Success(flutter::EncodableValue(virtual_screen::Detach()));
+          return;
+        }
         if (call.method_name() == "setSpeakersMuted") {
           const auto* muted = std::get_if<bool>(call.arguments());
           result->Success(flutter::EncodableValue(speaker_mute::SetMuted(muted && *muted)));
@@ -81,6 +107,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   display_channel_ = nullptr;
   speaker_mute::Restore();  // never leave the PC muted
+  virtual_screen::RecoverAfterCrash();  // and never leave the virtual screen on
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

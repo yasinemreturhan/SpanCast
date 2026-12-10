@@ -57,6 +57,9 @@ class _SenderViewState extends State<SenderView> {
   String? _primaryScreenId;
   String? _userScreenChoice;
   bool _loadingScreens = false;
+  VirtualScreenStatus? _virtualScreen;
+  bool _virtualScreenAttached = false;
+  bool _installingVirtualScreen = false;
 
   int _targetFps = 30;
 
@@ -70,12 +73,63 @@ class _SenderViewState extends State<SenderView> {
   bool get _isDesktop => WebRTC.platformIsDesktop;
   bool get _canScanQr => Platform.isAndroid || Platform.isIOS;
 
-  ShareTarget get _target => DisplayUtils.resolve(
-    mode: _mode,
-    screenIds: _screens.map((s) => s.id).toList(),
-    primaryId: _primaryScreenId,
-    userChoice: _userScreenChoice,
-  );
+  /// Windows "2. Ekran Yap" uses SpanCast's own virtual monitor (a brand-new
+  /// extra screen), not one of the monitors that are already there.
+  bool get _usesVirtualScreen => _mode == ShareMode.extend && DisplayUtils.supportsVirtualScreen;
+
+  ShareTarget get _target {
+    if (_usesVirtualScreen) {
+      // The source id is only known once the screen is added (at start).
+      return ShareTarget(null, needsSecondScreen: !(_virtualScreen?.installed ?? false));
+    }
+    return DisplayUtils.resolve(
+      mode: _mode,
+      screenIds: _screens.map((s) => s.id).toList(),
+      primaryId: _primaryScreenId,
+      userChoice: _userScreenChoice,
+    );
+  }
+
+  /// Adds the virtual monitor and waits until the screen capturer sees it.
+  Future<String?> _attachVirtualScreen() async {
+    final id = await DisplayUtils.attachVirtualScreen();
+    if (id == null) return null;
+    _virtualScreenAttached = true;
+    for (var i = 0; i < 16; i++) {
+      try {
+        final sources = await desktopCapturer.getSources(types: [SourceType.Screen]);
+        if (sources.any((s) => s.id == id)) return id;
+      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+    return id; // let the capturer try anyway
+  }
+
+  Future<void> _detachVirtualScreen() async {
+    if (!_virtualScreenAttached) return;
+    _virtualScreenAttached = false;
+    await DisplayUtils.detachVirtualScreen();
+  }
+
+  Future<void> _installVirtualScreen() async {
+    setState(() {
+      _installingVirtualScreen = true;
+      _setStatus('Sanal ekran kuruluyor... Windows izin isterse "Evet" deyin.');
+    });
+    final ok = await DisplayUtils.installVirtualScreen();
+    final status = await DisplayUtils.virtualScreenStatus();
+    if (!mounted) return;
+    setState(() {
+      _installingVirtualScreen = false;
+      _virtualScreen = status;
+      _setStatus(
+        ok
+            ? 'Sanal ekran hazır. Yayını başlatınca TV yeni bir ekran olarak eklenecek.'
+            : 'Sanal ekran kurulamadı (izin verilmedi ya da hata oluştu).',
+        error: !ok,
+      );
+    });
+  }
 
   @override
   void initState() {
@@ -124,10 +178,13 @@ class _SenderViewState extends State<SenderView> {
         thumbnailSize: ThumbnailSize(320, 180),
       );
       final primary = await DisplayUtils.primaryScreenId();
+      final virtualScreen = DisplayUtils.supportsVirtualScreen ? await DisplayUtils.virtualScreenStatus() : null;
       if (mounted) {
         setState(() {
-          _screens = sources;
+          // The virtual monitor is SpanCast's own; never offer it as a normal screen.
+          _screens = sources.where((s) => s.id != virtualScreen?.id).toList();
           _primaryScreenId = primary;
+          _virtualScreen = virtualScreen;
         });
       }
     } catch (_) {
@@ -254,8 +311,16 @@ class _SenderViewState extends State<SenderView> {
       }
       if (mounted) setState(() => _setStatus('Eşleşti! Ekran hazırlanıyor...'));
       try {
+        var sourceId = target.sourceId;
+        if (_usesVirtualScreen) {
+          if (mounted) setState(() => _setStatus('Yeni ekran ekleniyor...'));
+          sourceId = await _attachVirtualScreen();
+          if (sourceId == null) {
+            throw Exception('Sanal ekran eklenemedi');
+          }
+        }
         await webrtc.startScreenCapture(
-          sourceId: target.sourceId,
+          sourceId: sourceId,
           fps: _targetFps,
           enableAudio: _shareSystemAudio || _shareMicrophone,
           enableSystemAudio: _shareSystemAudio,
@@ -309,6 +374,7 @@ class _SenderViewState extends State<SenderView> {
 
   void _stopSharing() {
     DisplayUtils.setSpeakersMuted(false); // no-op unless SpanCast muted them
+    _detachVirtualScreen();
     _client?.close();
     _webrtc?.dispose();
     _client = null;
@@ -335,6 +401,7 @@ class _SenderViewState extends State<SenderView> {
     _discovery.dispose();
     // Close the stream without setState (the element is being torn down).
     DisplayUtils.setSpeakersMuted(false);
+    _detachVirtualScreen();
     _client?.close();
     _webrtc?.dispose();
     _hostController.dispose();
@@ -502,7 +569,9 @@ class _SenderViewState extends State<SenderView> {
                 child: _ModeCard(
                   icon: Icons.add_to_queue_rounded,
                   title: '2. Ekran Yap',
-                  text: 'TV ayrı bir monitör olur, pencereleri TV\'ye sürüklersiniz.',
+                  text: DisplayUtils.supportsVirtualScreen
+                      ? 'Bilgisayara yeni bir ekran eklenir; TV o ekran olur.'
+                      : 'TV ayrı bir monitör olur, pencereleri TV\'ye sürüklersiniz.',
                   selected: _mode == ShareMode.extend,
                   onTap: () {
                     setState(() {
@@ -516,7 +585,10 @@ class _SenderViewState extends State<SenderView> {
             ],
           ),
         ),
-        if (_mode == ShareMode.extend && target.needsSecondScreen) ...[
+        if (_usesVirtualScreen) ...[
+          const SizedBox(height: 14),
+          target.needsSecondScreen ? _buildVirtualScreenInstall() : _buildVirtualScreenReady(),
+        ] else if (_mode == ShareMode.extend && target.needsSecondScreen) ...[
           const SizedBox(height: 14),
           _buildSecondScreenSetup(),
         ] else if (_screens.length > 1) ...[
@@ -537,6 +609,57 @@ class _SenderViewState extends State<SenderView> {
             contentPadding: EdgeInsets.zero,
           ),
         ],
+      ],
+    );
+  }
+
+  /// Windows, first use: install the bundled virtual screen driver.
+  Widget _buildVirtualScreenInstall() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.accent.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Bir kerelik kurulum',
+            style: TextStyle(color: AppColors.accent, fontWeight: FontWeight.w700, fontSize: 15),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'TV\'nin yeni bir ekran olarak eklenebilmesi için ücretsiz bir sanal ekran sürücüsü kurulur. '
+            'Windows bir kez "Evet" diye izin ister; sonra her seferinde kendiliğinden çalışır.',
+            style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: _installingVirtualScreen ? null : _installVirtualScreen,
+            icon: _installingVirtualScreen
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.add_to_queue),
+            label: Text(_installingVirtualScreen ? 'Kuruluyor...' : 'Sanal Ekranı Kur'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVirtualScreenReady() {
+    return const Row(
+      children: [
+        Icon(Icons.check_circle, color: AppColors.success, size: 20),
+        SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Yayın başlayınca bilgisayara yeni bir ekran eklenir ve TV\'de görünür. '
+            'Pencereleri ekranın sağ kenarından TV\'ye sürükleyin. Yayın bitince ekran kaldırılır.',
+            style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
+          ),
+        ),
       ],
     );
   }

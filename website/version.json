@@ -1,8 +1,8 @@
 {
-  "version": "0.2.3",
-  "versionCode": 5,
+  "version": "0.2.4",
+  "versionCode": 6,
   "releaseDate": "2026-12-10",
-  "releaseNotes": "SpanCast v0.2.3:\n• Telefondan paylaşırken telefonun sesi (video, müzik, oyun) artık karşıya gidiyor\n• Android 14 ve üstünde ekran paylaşımı açılırken oluşan çökme giderildi\n• Windows: \"Ses sadece TV'den çıksın\" seçeneği (paylaşım sürerken bilgisayar hoparlörü susar)\n• Bilgisayarda Ekranı Çoğalt / 2. Ekran Yap seçenekleri",
+  "releaseNotes": "SpanCast v0.2.4:\n• Windows: \"2. Ekran Yap\" artık bilgisayara yepyeni bir ekran ekliyor; iki monitörün varsa TV 3. ekran oluyor. İlk kullanımda bir kerelik kurulum (Windows bir kez izin ister)\n• Telefondan paylaşırken telefonun sesi de gidiyor\n• Windows: \"Ses sadece TV'den çıksın\" seçeneği\n• Android 14+ çökme düzeltmesi",
   "downloads": {
     "android": "https://spancast.yasinemreturhan.com/SpanCast.apk",
     "windows": "https://spancast.yasinemreturhan.com/SpanCast-Windows-x64.zip",

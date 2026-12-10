@@ -43,4 +43,10 @@ void main() {
     final gone = DisplayUtils.resolve(mode: ShareMode.mirror, screenIds: ['0'], primaryId: '0', userChoice: '5');
     expect(gone.sourceId, '0');
   });
+
+  test('PowerShell -EncodedCommand uses UTF-16LE base64', () {
+    // Same as [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('abc'))
+    expect(encodePowerShell('abc'), 'YQBiAGMA');
+    expect(encodePowerShell("\$s='C:\\a b'"), 'JABzAD0AJwBDADoAXABhACAAYgAnAA==');
+  });
 }
