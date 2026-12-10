@@ -5,6 +5,7 @@ import '../protocol/models.dart';
 import '../protocol/proof.dart';
 import 'rate_limiter.dart';
 import 'room_manager.dart';
+import 'tv_receiver_page.dart';
 
 class _SenderClient {
   final Sender sender;
@@ -136,6 +137,17 @@ class SignalingServer {
           'version': '0.1.0',
           'caps': ['mirror', 'multi'],
         }));
+      request.response.close();
+      return;
+    }
+
+    // Receiver page for smart TVs without the app (Samsung / LG browser).
+    if (path == '/tv' || path == '/tv/') {
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType.html
+        ..headers.add('Cache-Control', 'no-store')
+        ..write(tvReceiverHtml);
       request.response.close();
       return;
     }

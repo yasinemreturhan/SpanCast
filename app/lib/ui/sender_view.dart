@@ -8,6 +8,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../core/client/signaling_client.dart';
 import '../core/discovery/device_model.dart';
 import '../core/discovery/discovery_service.dart';
+import '../core/server/browser_tv_host.dart';
 import '../core/protocol/pairing_link.dart';
 import '../core/storage/trust_store.dart';
 import '../core/update/update_service.dart';
@@ -60,6 +61,11 @@ class _SenderViewState extends State<SenderView> {
   VirtualScreenStatus? _virtualScreen;
   bool _virtualScreenAttached = false;
   bool _installingVirtualScreen = false;
+
+  // Samsung / LG TV through its web browser (this device serves the page).
+  final BrowserTvHost _browserTv = BrowserTvHost();
+  bool _browserTvMode = false;
+  List<String> _browserTvAddresses = [];
 
   int _targetFps = 30;
 
@@ -223,11 +229,80 @@ class _SenderViewState extends State<SenderView> {
     if (link != null && mounted) _applyPairingLink(link);
   }
 
+  /// Samsung / LG (no SpanCast app): this device serves the receiver page and
+  /// the TV opens it in its own browser. Only the local network is used.
+  Future<void> _selectBrowserTv() async {
+    final port = await _browserTv.start();
+    final addresses = await BrowserTvHost.lanAddresses();
+    if (!mounted) return;
+    setState(() {
+      if (port == null) {
+        _setStatus('TV sayfası başlatılamadı (8788-8791 portları dolu).', error: true);
+        return;
+      }
+      _browserTvMode = true;
+      _hostController.text = '127.0.0.1:$port';
+      _selectedDeviceName = 'Samsung / LG TV';
+      _selectedDeviceToken = null;
+      _pinController.clear();
+      _browserTvAddresses = addresses.map((ip) => '$ip:$port/tv').toList();
+      _setStatus(null);
+    });
+  }
+
+  Widget _buildBrowserTvSteps() {
+    final main = _browserTvAddresses.isNotEmpty ? _browserTvAddresses.first : null;
+    final others = _browserTvAddresses.skip(1).toList();
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.accent.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const _NumberedLine(1, 'TV\'de internet tarayıcısını açın (Samsung: "Internet", LG: "Web Tarayıcı").'),
+          const _NumberedLine(2, 'Adres çubuğuna şunu yazın:'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 4, 0, 10),
+            child: SelectableText(
+              main ?? 'Ağ adresi bulunamadı. Wi-Fi\'a bağlı mısınız?',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 24,
+                fontWeight: FontWeight.w800,
+                fontFamily: 'monospace',
+              ),
+            ),
+          ),
+          const _NumberedLine(3, 'TV\'de çıkan 6 haneli kodu aşağıya yazıp yayını başlatın.'),
+          const SizedBox(height: 4),
+          Text(
+            'Görüntü doğrudan bu cihazdan TV\'ye gider; internet kullanılmaz. '
+            'TV ile bu cihaz aynı Wi-Fi\'da olmalı.'
+            '${Platform.isWindows ? ' Windows güvenlik duvarı izin sorarsa "İzin ver" deyin.' : ''}',
+            style: const TextStyle(color: AppColors.textMuted, fontSize: 12.5, height: 1.4),
+          ),
+          if (others.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Açılmazsa şunları deneyin: ${others.join('  ·  ')}',
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   void _selectDevice(DiscoveredDevice device) {
     setState(() {
       _hostController.text = device.endpoint;
       _selectedDeviceName = device.name;
       _selectedDeviceToken = _trustStore?.getToken(device.endpoint);
+      _browserTvMode = false;
       _statusMessage = null;
     });
   }
@@ -255,7 +330,7 @@ class _SenderViewState extends State<SenderView> {
     final host = _hostController.text.trim();
     final pin = _pinController.text.trim();
     final name = _nameController.text.trim().isEmpty ? DeviceUtils.deviceName : _nameController.text.trim();
-    final token = _selectedDeviceToken ?? _trustStore?.getToken(host);
+    final token = _browserTvMode ? null : (_selectedDeviceToken ?? _trustStore?.getToken(host));
 
     if (host.isEmpty) {
       setState(() => _setStatus('Önce listeden bir TV / ekran seçin.', error: true));
@@ -307,7 +382,8 @@ class _SenderViewState extends State<SenderView> {
     client.on('paired', (msg) async {
       final issued = client.issuedToken;
       if (issued != null) {
-        await _trustStore?.saveToken(host, issued);
+        // A browser TV page is a new room on every load: its token is useless.
+        if (!_browserTvMode) await _trustStore?.saveToken(host, issued);
       }
       if (mounted) setState(() => _setStatus('Eşleşti! Ekran hazırlanıyor...'));
       try {
@@ -399,6 +475,7 @@ class _SenderViewState extends State<SenderView> {
     _linkSub?.cancel();
     _devicesSub?.cancel();
     _discovery.dispose();
+    _browserTv.stop();
     // Close the stream without setState (the element is being torn down).
     DisplayUtils.setSpeakersMuted(false);
     _detachVirtualScreen();
@@ -499,6 +576,17 @@ class _SenderViewState extends State<SenderView> {
                 ),
             ],
           ),
+        const SizedBox(height: 10),
+        // Smart TVs without the app (Samsung, LG, ...): through the TV browser.
+        _DeviceTile(
+          name: 'Samsung / LG TV',
+          subtitle: 'TV\'nin tarayıcısıyla · kurulum yok',
+          icon: Icons.public,
+          selected: _browserTvMode,
+          trusted: false,
+          onTap: _selectBrowserTv,
+        ),
+        if (_browserTvMode) ...[const SizedBox(height: 12), _buildBrowserTvSteps()],
         if (needsPin) ...[
           const SizedBox(height: 14),
           TextField(
@@ -1044,6 +1132,7 @@ class _DeviceTile extends StatelessWidget {
   final bool selected;
   final bool trusted;
   final VoidCallback onTap;
+  final IconData icon;
 
   const _DeviceTile({
     required this.name,
@@ -1051,6 +1140,7 @@ class _DeviceTile extends StatelessWidget {
     required this.selected,
     required this.trusted,
     required this.onTap,
+    this.icon = Icons.tv_rounded,
   });
 
   @override
@@ -1068,7 +1158,7 @@ class _DeviceTile extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.tv_rounded, color: selected ? AppColors.accent : Colors.white70, size: 28),
+            Icon(icon, color: selected ? AppColors.accent : Colors.white70, size: 28),
             const SizedBox(width: 12),
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,

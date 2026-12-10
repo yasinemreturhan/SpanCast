@@ -44,8 +44,8 @@ class AppUpdateInfo {
 }
 
 class UpdateService {
-  static const int currentVersionCode = 8;
-  static const String currentVersionName = '0.2.6';
+  static const int currentVersionCode = 9;
+  static const String currentVersionName = '0.2.7';
 
   /// Can be pointed at a local test server with
   /// --dart-define=SPANCAST_UPDATE_URL=http://127.0.0.1:8099/version.json

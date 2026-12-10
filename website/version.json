@@ -1,8 +1,8 @@
 {
-  "version": "0.2.6",
-  "versionCode": 8,
+  "version": "0.2.7",
+  "versionCode": 9,
   "releaseDate": "2026-12-10",
-  "releaseNotes": "SpanCast v0.2.6:\n• Windows otomatik güncelleme yenilendi: pencere açmadan kurar, aynı anda tek güncelleyici çalışır, sonucu %TEMP%\\spancast_update.log dosyasına yazar; kurulum başarısız olursa eski sürüm açılır.\n  Önemli: Eski bir sürümden geçerken boş bir siyah \"find\" penceresi takılı kalırsa, Görev Yöneticisi'nden \"Windows Komut İşlemcisi\"ni kapatıp bu sürümü siteden bir kez elle indirin.\n• Windows: \"2. Ekran Yap\" bilgisayara yepyeni bir ekran ekliyor\n• Telefondan paylaşırken telefonun sesi de gidiyor\n• Windows: \"Ses sadece TV'den çıksın\" seçeneği",
+  "releaseNotes": "SpanCast v0.2.7:\n• Samsung ve LG TV'lere uygulama kurmadan yansıtma: \"Samsung / LG TV\"yi seçin, TV'nin tarayıcısına gösterilen adresi yazın, TV'deki kodu girin. Görüntü evinizin ağında kalır, internet kullanılmaz.\n• Windows otomatik güncelleme: pencere açmadan kurar, sonucu %TEMP%\\spancast_update.log dosyasına yazar.\n• Windows: \"2. Ekran Yap\" yepyeni bir ekran ekler; \"Ses sadece TV'den çıksın\" seçeneği.\n• Telefondan paylaşırken telefonun sesi de gider.",
   "downloads": {
     "android": "https://spancast.yasinemreturhan.com/SpanCast.apk",
     "windows": "https://spancast.yasinemreturhan.com/SpanCast-Windows-x64.zip",
