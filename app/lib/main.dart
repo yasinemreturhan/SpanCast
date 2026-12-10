@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'dev/audio_selftest.dart';
 import 'core/utils/device_utils.dart';
 import 'ui/receiver_view.dart';
 import 'ui/sender_view.dart';
@@ -13,6 +14,10 @@ void main() async {
     await WebRTC.initialize(options: {'zeroPlayoutDelay': true});
   } catch (_) {}
   await DeviceUtils.init();
+  if (const bool.fromEnvironment('SPANCAST_AUDIO_SELFTEST')) {
+    runApp(const AudioSelfTestApp());
+    return;
+  }
   runApp(const SpanCastApp());
 }
 

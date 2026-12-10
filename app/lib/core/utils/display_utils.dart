@@ -79,6 +79,21 @@ class DisplayUtils {
     } catch (_) {}
   }
 
+  /// Whether this computer can mute its own speakers while sharing
+  /// ("sound only on the TV"). Windows only for now.
+  static bool get canMuteSpeakers => !kIsWeb && Platform.isWindows;
+
+  /// Mutes (true) or restores (false) the PC speakers. The shared sound is
+  /// captured per application, so the TV keeps getting it.
+  static Future<bool> setSpeakersMuted(bool muted) async {
+    if (!canMuteSpeakers) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setSpeakersMuted', muted) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Where to get a free virtual monitor for "2. Ekran" mode.
   static String get virtualDisplayUrl => !kIsWeb && Platform.isMacOS
       ? 'https://github.com/waydabber/BetterDisplay/releases'

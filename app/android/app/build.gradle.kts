@@ -62,6 +62,7 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.findByName("release")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -78,6 +79,8 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("com.googlecode.plist:dd-plist:1.28")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // Same libwebrtc as flutter_webrtc (needed to compile SystemAudioCapture).
+    compileOnly("io.github.webrtc-sdk:android:150.7871.01")
 }
 
 kotlin {

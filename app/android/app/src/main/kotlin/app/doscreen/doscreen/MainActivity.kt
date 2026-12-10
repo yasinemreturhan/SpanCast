@@ -50,11 +50,16 @@ class ScreenCaptureService : Service() {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                )
+                // Add the microphone type once RECORD_AUDIO is granted, so the
+                // phone's sound keeps flowing while SpanCast is in the background.
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                startForeground(NOTIFICATION_ID, notification, types)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -132,6 +137,28 @@ class MainActivity : FlutterActivity() {
                         true
                     }
                     result.success(granted)
+                }
+                "startSystemAudio" -> {
+                    val withMic = call.argument<Boolean>("withMic") ?: false
+                    result.success(SystemAudioCapture.start(withMic))
+                }
+                "systemAudioDiagnostics" -> {
+                    if (call.argument<Boolean>("playTone") == true) SystemAudioCapture.playTestTone(3000)
+                    result.success(
+                        mapOf(
+                            "processedFrames" to SystemAudioCapture.processedFrames,
+                            "injectedPeak" to SystemAudioCapture.injectedPeak.toDouble(),
+                        )
+                    )
+                }
+                "stopSystemAudio" -> {
+                    SystemAudioCapture.stop()
+                    result.success(true)
+                }
+                "setSystemAudioMix" -> {
+                    call.argument<Double>("gain")?.let { SystemAudioCapture.gain = it.toFloat() }
+                    call.argument<Boolean>("withMic")?.let { SystemAudioCapture.mixMic = it }
+                    result.success(true)
                 }
                 else -> result.notImplemented()
             }

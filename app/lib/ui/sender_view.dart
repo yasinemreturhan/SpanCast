@@ -59,6 +59,11 @@ class _SenderViewState extends State<SenderView> {
   bool _loadingScreens = false;
 
   int _targetFps = 30;
+
+  /// Windows: mute the PC speakers while sharing, so the sound only plays on
+  /// the TV ("Ses sadece TV'den").
+  bool _soundOnlyOnTv = false;
+  bool _speakersMutedNow = false;
   bool _hasMacScreenPermission = true;
   StreamSubscription<PairingLink>? _linkSub;
 
@@ -263,6 +268,10 @@ class _SenderViewState extends State<SenderView> {
             _setStatus(null);
           });
         }
+        if (_soundOnlyOnTv && _shareSystemAudio) {
+          final ok = await DisplayUtils.setSpeakersMuted(true);
+          if (mounted) setState(() => _speakersMutedNow = ok);
+        }
       } catch (e) {
         if (mounted) setState(() => _setStatus('Ekran yakalanamadı: $e', error: true));
         _stopSharing();
@@ -299,6 +308,7 @@ class _SenderViewState extends State<SenderView> {
   }
 
   void _stopSharing() {
+    DisplayUtils.setSpeakersMuted(false); // no-op unless SpanCast muted them
     _client?.close();
     _webrtc?.dispose();
     _client = null;
@@ -307,8 +317,15 @@ class _SenderViewState extends State<SenderView> {
       setState(() {
         _isStreaming = false;
         _isConnecting = false;
+        _speakersMutedNow = false;
       });
     }
+  }
+
+  Future<void> _toggleSpeakersLive() async {
+    final want = !_speakersMutedNow;
+    final ok = await DisplayUtils.setSpeakersMuted(want);
+    if (mounted) setState(() => _speakersMutedNow = want && ok);
   }
 
   @override
@@ -317,6 +334,7 @@ class _SenderViewState extends State<SenderView> {
     _devicesSub?.cancel();
     _discovery.dispose();
     // Close the stream without setState (the element is being torn down).
+    DisplayUtils.setSpeakersMuted(false);
     _client?.close();
     _webrtc?.dispose();
     _hostController.dispose();
@@ -504,6 +522,20 @@ class _SenderViewState extends State<SenderView> {
         ] else if (_screens.length > 1) ...[
           const SizedBox(height: 14),
           _buildScreenThumbnails(target),
+        ],
+        if (DisplayUtils.canMuteSpeakers) ...[
+          const SizedBox(height: 10),
+          SwitchListTile(
+            value: _soundOnlyOnTv && _shareSystemAudio,
+            onChanged: _shareSystemAudio ? (v) => setState(() => _soundOnlyOnTv = v) : null,
+            title: const Text('Ses sadece TV\'den çıksın', style: TextStyle(color: Colors.white, fontSize: 14)),
+            subtitle: const Text(
+              'Paylaşım sürerken bilgisayarın hoparlörü susar, bitince geri açılır.',
+              style: TextStyle(fontSize: 12),
+            ),
+            secondary: const Icon(Icons.speaker_group_outlined),
+            contentPadding: EdgeInsets.zero,
+          ),
         ],
       ],
     );
@@ -766,6 +798,17 @@ class _SenderViewState extends State<SenderView> {
                 ),
             ],
           ),
+          if (DisplayUtils.canMuteSpeakers && _shareSystemAudio) ...[
+            const SizedBox(height: 10),
+            _ToggleChip(
+              on: !_speakersMutedNow,
+              onIcon: Icons.speaker,
+              offIcon: Icons.tv,
+              onText: 'Ses: bilgisayar + TV',
+              offText: 'Ses: sadece TV',
+              onTap: _toggleSpeakersLive,
+            ),
+          ],
           const SizedBox(height: 16),
           FilledButton.icon(
             onPressed: _stopSharing,
