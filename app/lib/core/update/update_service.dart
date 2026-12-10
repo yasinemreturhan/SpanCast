@@ -44,8 +44,8 @@ class AppUpdateInfo {
 }
 
 class UpdateService {
-  static const int currentVersionCode = 7;
-  static const String currentVersionName = '0.2.5';
+  static const int currentVersionCode = 8;
+  static const String currentVersionName = '0.2.6';
 
   /// Can be pointed at a local test server with
   /// --dart-define=SPANCAST_UPDATE_URL=http://127.0.0.1:8099/version.json
@@ -122,9 +122,67 @@ class UpdateService {
     }
 
     final isWindows = updateKind == UpdateKind.selfReplace;
-    final workDir = Directory('${Directory.systemTemp.path}${Platform.pathSeparator}spancast_update');
-    if (await workDir.exists()) await workDir.delete(recursive: true);
+    if (isWindows && _windowsUpdateRunning) {
+      throw const UpdateException('Güncelleme zaten sürüyor.');
+    }
+    // Windows gets a fresh folder per update, so starting a new download can
+    // never delete files that a still-running updater is copying.
+    final sep = Platform.pathSeparator;
+    final workDir = Directory(
+      '${Directory.systemTemp.path}${sep}spancast_update${isWindows ? '_${DateTime.now().millisecondsSinceEpoch}' : ''}',
+    );
+    if (isWindows) {
+      _windowsUpdateRunning = true;
+      _cleanOldWindowsUpdateDirs();
+    } else if (await workDir.exists()) {
+      await workDir.delete(recursive: true);
+    }
     await workDir.create(recursive: true);
+    try {
+      await _downloadAndApply(downloadUrl, workDir, isWindows, onProgress);
+    } finally {
+      _windowsUpdateRunning = false;
+    }
+  }
+
+  static bool _windowsUpdateRunning = false;
+
+  /// Leftovers from earlier updates (best effort; folders in use are skipped).
+  static void _cleanOldWindowsUpdateDirs() {
+    try {
+      for (final e in Directory.systemTemp.listSync()) {
+        final name = e.uri.pathSegments.where((s) => s.isNotEmpty).last;
+        if (e is Directory && (name == 'spancast_update' || name.startsWith('spancast_update_'))) {
+          try {
+            e.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Quick check that a download is a zip (PK header and not tiny).
+  static bool _looksLikeZip(File f) {
+    try {
+      if (f.lengthSync() < 1024) return false;
+      final raf = f.openSync();
+      final head = raf.readSync(2);
+      raf.closeSync();
+      return head.length == 2 && head[0] == 0x50 && head[1] == 0x4b;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Log of the Windows updater (kept across updates).
+  static String get windowsUpdateLogPath => '${Directory.systemTemp.path}\\spancast_update.log';
+
+  static Future<void> _downloadAndApply(
+    String downloadUrl,
+    Directory workDir,
+    bool isWindows,
+    void Function(double progress, int received, int total) onProgress,
+  ) async {
     final targetFile = File('${workDir.path}${Platform.pathSeparator}${isWindows ? 'update.zip' : 'update.apk'}');
 
     await _download(downloadUrl, targetFile, onProgress);
@@ -150,16 +208,11 @@ class UpdateService {
       return;
     }
 
+    // Extraction happens in the hidden updater script (a PowerShell started
+    // from here would flash a console window). Only sanity-check the zip.
     final extractDir = Directory('${workDir.path}\\new');
-    final unzip = await Process.run('powershell', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      "Expand-Archive -LiteralPath '${targetFile.path}' -DestinationPath '${extractDir.path}' -Force",
-    ]);
-    if (unzip.exitCode != 0 || !File('${extractDir.path}\\SpanCast.exe').existsSync()) {
-      throw const UpdateException('Güncelleme paketi açılamadı.');
+    if (!_looksLikeZip(targetFile)) {
+      throw const UpdateException('Güncelleme paketi bozuk indi, lütfen tekrar deneyin.');
     }
 
     // The copy runs in a PowerShell script once SpanCast has exited.
@@ -169,7 +222,13 @@ class UpdateService {
     // fallback if Windows Script Host is disabled.
     final script = File('${workDir.path}\\apply_update.ps1');
     await script.writeAsString(
-      buildWindowsUpdateScript(pid: pid, sourceDir: extractDir.path, installDir: installDir.path),
+      buildWindowsUpdateScript(
+        pid: pid,
+        zipPath: targetFile.path,
+        sourceDir: extractDir.path,
+        installDir: installDir.path,
+        logPath: windowsUpdateLogPath,
+      ),
     );
     final launcher = File('${workDir.path}\\run_hidden.vbs');
     await launcher.writeAsString(windowsHiddenLauncherVbs);
@@ -199,24 +258,71 @@ class UpdateService {
       'CreateObject("WScript.Shell").Run "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass '
       '-WindowStyle Hidden -File """ & WScript.Arguments(0) & """", 0, False\r\n';
 
-  /// PowerShell script that waits (max 60 s) for the app to exit, copies the
-  /// new files over the install folder and starts the updated app. Only
-  /// in-process cmdlets are used, so no console window ever appears.
+  /// PowerShell updater:
+  /// - only one runs at a time (named mutex; a second copy logs and exits),
+  /// - waits for SpanCast to exit with Wait-Process (max 60 s, then stops it);
+  ///   no `tasklist | find` pipe and no `timeout`,
+  /// - copies with robocopy and checks its exit code (8 and above = failure,
+  ///   retried up to 5 times),
+  /// - writes every step to [logPath], then starts SpanCast again (the new
+  ///   version, or the old one if the copy failed).
+  /// It runs inside the hidden PowerShell console, so robocopy opens no window.
   @visibleForTesting
-  static String buildWindowsUpdateScript({required int pid, required String sourceDir, required String installDir}) {
+  static String buildWindowsUpdateScript({
+    required int pid,
+    String? zipPath,
+    required String sourceDir,
+    required String installDir,
+    required String logPath,
+  }) {
     String q(String s) => "'${s.replaceAll("'", "''")}'";
     return [
-      r"$ErrorActionPreference = 'SilentlyContinue'",
+      r"$ErrorActionPreference = 'Continue'",
       '\$src = ${q(sourceDir)}',
       '\$dst = ${q(installDir)}',
-      'Wait-Process -Id $pid -Timeout 60',
-      'Stop-Process -Id $pid -Force',
-      'Start-Sleep -Milliseconds 500',
-      r'for ($i = 0; $i -lt 10; $i++) {',
-      r'  try { Copy-Item -Path (Join-Path $src "*") -Destination $dst -Recurse -Force -ErrorAction Stop; break }',
-      r'  catch { Start-Sleep -Seconds 1 }',
+      '\$log = ${q(logPath)}',
+      r'function Log([string]$m) { Add-Content -LiteralPath $log -Value ("{0} [{1}] {2}" -f (Get-Date -Format s), $PID, $m) -Encoding UTF8 }',
+      r"$mutex = New-Object System.Threading.Mutex($false, 'Local\SpanCastUpdater')",
+      r'$owned = $false',
+      r'try { $owned = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }',
+      r"if (-not $owned) { Log 'another updater is already running; exiting'; exit 2 }",
+      'try {',
+      '  Log "update started: waiting for SpanCast (PID $pid) to exit"',
+      '  Wait-Process -Id $pid -Timeout 60 -ErrorAction SilentlyContinue',
+      '  if (Get-Process -Id $pid -ErrorAction SilentlyContinue) {',
+      "    Log 'SpanCast still running after 60 s; stopping it'",
+      '    Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue',
+      '    Start-Sleep -Seconds 1',
+      '  }',
+      r'  $rc = 16',
+      if (zipPath != null) ...[
+        '  \$zip = ${q(zipPath)}',
+        r'  try {',
+        r'    Expand-Archive -LiteralPath $zip -DestinationPath $src -Force -ErrorAction Stop',
+        r"    Log 'package extracted'",
+        r'  } catch { Log "UPDATE FAILED: could not extract the package: $_"; $rc = 99 }',
+        r"  if ($rc -ne 99 -and -not (Test-Path (Join-Path $src 'SpanCast.exe'))) {",
+        r"    Log 'UPDATE FAILED: SpanCast.exe missing in the package'; $rc = 99",
+        r'  }',
+      ],
+      r'  for ($i = 1; $i -le 5 -and $rc -ne 99; $i++) {',
+      r'    & robocopy $src $dst /E /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null',
+      r'    $rc = $LASTEXITCODE',
+      r'    Log "robocopy attempt $i exit code $rc"',
+      r'    if ($rc -lt 8) { break }',
+      r'    Start-Sleep -Seconds 2',
+      '  }',
+      r'  if ($rc -ge 8) { Log "UPDATE FAILED (code $rc); starting the existing version" }',
+      r"  else { Log 'update applied' }",
+      r'  $exe = Join-Path $dst "SpanCast.exe"',
+      r'  Start-Process -FilePath $exe -WorkingDirectory $dst',
+      r'  Log "started $exe"',
+      '} catch {',
+      r'  Log "ERROR: $_"',
+      '} finally {',
+      r'  $mutex.ReleaseMutex()',
+      r'  $mutex.Dispose()',
       '}',
-      r'Start-Process -FilePath (Join-Path $dst "SpanCast.exe") -WorkingDirectory $dst',
       '',
     ].join('\r\n');
   }

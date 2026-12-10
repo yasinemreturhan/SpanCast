@@ -1,8 +1,8 @@
 {
-  "version": "0.2.5",
-  "versionCode": 7,
+  "version": "0.2.6",
+  "versionCode": 8,
   "releaseDate": "2026-12-10",
-  "releaseNotes": "SpanCast v0.2.5:\n• Windows otomatik güncelleme düzeltildi: artık pencere açılmadan kurup yeniden başlatıyor.\n  Önemli: Windows'ta güncelleme sırasında boş bir siyah pencere takılı kalırsa, Görev Yöneticisi'nden \"Windows Komut İşlemcisi\"ni kapatıp bu sürümü siteden bir kez elle indirin.\n• Windows: \"2. Ekran Yap\" bilgisayara yepyeni bir ekran ekliyor (TV 3. ekran olabilir)\n• Telefondan paylaşırken telefonun sesi de gidiyor\n• Windows: \"Ses sadece TV'den çıksın\" seçeneği",
+  "releaseNotes": "SpanCast v0.2.6:\n• Windows otomatik güncelleme yenilendi: pencere açmadan kurar, aynı anda tek güncelleyici çalışır, sonucu %TEMP%\\spancast_update.log dosyasına yazar; kurulum başarısız olursa eski sürüm açılır.\n  Önemli: Eski bir sürümden geçerken boş bir siyah \"find\" penceresi takılı kalırsa, Görev Yöneticisi'nden \"Windows Komut İşlemcisi\"ni kapatıp bu sürümü siteden bir kez elle indirin.\n• Windows: \"2. Ekran Yap\" bilgisayara yepyeni bir ekran ekliyor\n• Telefondan paylaşırken telefonun sesi de gidiyor\n• Windows: \"Ses sadece TV'den çıksın\" seçeneği",
   "downloads": {
     "android": "https://spancast.yasinemreturhan.com/SpanCast.apk",
     "windows": "https://spancast.yasinemreturhan.com/SpanCast-Windows-x64.zip",
