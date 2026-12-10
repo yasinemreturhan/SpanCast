@@ -44,10 +44,15 @@ class AppUpdateInfo {
 }
 
 class UpdateService {
-  static const int currentVersionCode = 2;
-  static const String currentVersionName = '0.2.0';
+  static const int currentVersionCode = 4;
+  static const String currentVersionName = '0.2.2';
 
-  static const String updateCheckUrl = 'https://spancast.yasinemreturhan.com/version.json';
+  /// Can be pointed at a local test server with
+  /// --dart-define=SPANCAST_UPDATE_URL=http://127.0.0.1:8099/version.json
+  static const String updateCheckUrl = String.fromEnvironment(
+    'SPANCAST_UPDATE_URL',
+    defaultValue: 'https://spancast.yasinemreturhan.com/version.json',
+  );
   static const MethodChannel _channel = MethodChannel('app.spancast/updater');
 
   static String? _platformKey() {
@@ -93,41 +98,167 @@ class UpdateService {
     return null;
   }
 
-  /// Downloads the APK and triggers Android system package installer directly.
+  /// How an update is applied on this platform.
+  static UpdateKind get updateKind {
+    if (kIsWeb) return UpdateKind.openPage;
+    if (Platform.isAndroid) return UpdateKind.installer;
+    if (Platform.isWindows) return UpdateKind.selfReplace;
+    return UpdateKind.openPage; // macOS / Linux: the download page opens
+  }
+
+  /// Downloads and applies the update:
+  /// - Android: downloads the APK and opens the system installer (the user
+  ///   confirms with one tap; side-loaded apps cannot update silently).
+  /// - Windows: downloads the zip, extracts it, and a small script replaces
+  ///   the app files after SpanCast exits, then starts the new version.
+  /// - Others: opens the download link in the browser.
   static Future<void> downloadAndInstall({
     required String downloadUrl,
     required void Function(double progress, int received, int total) onProgress,
   }) async {
-    final client = HttpClient();
-    final request = await client.getUrl(Uri.parse(downloadUrl));
-    final response = await request.close();
-
-    if (response.statusCode != 200) {
-      throw Exception('İndirme sunucu hatası: HTTP ${response.statusCode}');
+    if (updateKind == UpdateKind.openPage) {
+      await openUrl(downloadUrl);
+      return;
     }
 
-    final totalBytes = response.contentLength;
-    final tempDir = Directory.systemTemp;
-    final targetFile = File('${tempDir.path}/spancast_update.apk');
-    if (await targetFile.exists()) {
-      await targetFile.delete();
-    }
+    final isWindows = updateKind == UpdateKind.selfReplace;
+    final workDir = Directory('${Directory.systemTemp.path}${Platform.pathSeparator}spancast_update');
+    if (await workDir.exists()) await workDir.delete(recursive: true);
+    await workDir.create(recursive: true);
+    final targetFile = File('${workDir.path}${Platform.pathSeparator}${isWindows ? 'update.zip' : 'update.apk'}');
 
-    final sink = targetFile.openWrite();
-    int receivedBytes = 0;
-
-    await for (final chunk in response) {
-      sink.add(chunk);
-      receivedBytes += chunk.length;
-      if (totalBytes > 0) {
-        onProgress(receivedBytes / totalBytes, receivedBytes, totalBytes);
-      }
-    }
-    await sink.flush();
-    await sink.close();
+    await _download(downloadUrl, targetFile, onProgress);
 
     if (Platform.isAndroid) {
-      await _channel.invokeMethod('installApk', {'filePath': targetFile.path});
+      final outcome = await _channel.invokeMethod<Object?>('installApk', {'filePath': targetFile.path});
+      if (outcome == 'needs-permission') {
+        _pendingApkPath = targetFile.path;
+        throw const UpdateNeedsPermission();
+      }
+      return;
+    }
+
+    // Windows: make sure we can write next to the running exe; otherwise
+    // (e.g. installed under Program Files) fall back to the download page.
+    final installDir = File(Platform.resolvedExecutable).parent;
+    try {
+      final probe = File('${installDir.path}\\.spancast_write_test');
+      await probe.writeAsString('ok');
+      await probe.delete();
+    } catch (_) {
+      await openUrl(downloadUrl);
+      return;
+    }
+
+    final extractDir = Directory('${workDir.path}\\new');
+    final unzip = await Process.run('powershell', [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      "Expand-Archive -LiteralPath '${targetFile.path}' -DestinationPath '${extractDir.path}' -Force",
+    ]);
+    if (unzip.exitCode != 0 || !File('${extractDir.path}\\SpanCast.exe').existsSync()) {
+      throw const UpdateException('Güncelleme paketi açılamadı.');
+    }
+
+    final script = File('${workDir.path}\\apply_update.cmd');
+    await script.writeAsString(
+      buildWindowsUpdateScript(pid: pid, sourceDir: extractDir.path, installDir: installDir.path),
+    );
+    await Process.start('cmd', ['/c', script.path], mode: ProcessStartMode.detached, runInShell: false);
+    exit(0);
+  }
+
+  /// Batch script that waits for the app to exit, copies the new files over
+  /// the install folder and starts the updated app.
+  @visibleForTesting
+  static String buildWindowsUpdateScript({required int pid, required String sourceDir, required String installDir}) {
+    return [
+      '@echo off',
+      'chcp 65001 >nul',
+      ':wait',
+      'tasklist /FI "PID eq $pid" 2>nul | find "$pid" >nul',
+      'if not errorlevel 1 (',
+      '  timeout /t 1 /nobreak >nul',
+      '  goto wait',
+      ')',
+      'robocopy "$sourceDir" "$installDir" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+      'start "" "$installDir\\SpanCast.exe"',
+      '',
+    ].join('\r\n');
+  }
+
+  static Future<void> _download(
+    String url,
+    File target,
+    void Function(double progress, int received, int total) onProgress,
+  ) async {
+    final client = HttpClient();
+    try {
+      final request = await client.getUrl(Uri.parse(url));
+      final response = await request.close();
+      if (response.statusCode != 200) {
+        throw Exception('İndirme sunucu hatası: HTTP ${response.statusCode}');
+      }
+      final totalBytes = response.contentLength;
+      final sink = target.openWrite();
+      int receivedBytes = 0;
+      await for (final chunk in response) {
+        sink.add(chunk);
+        receivedBytes += chunk.length;
+        if (totalBytes > 0) onProgress(receivedBytes / totalBytes, receivedBytes, totalBytes);
+      }
+      await sink.flush();
+      await sink.close();
+    } finally {
+      client.close();
     }
   }
+
+  static String? _pendingApkPath;
+
+  /// Retries the Android install after the user granted the permission.
+  /// Returns true when the system installer was opened.
+  static Future<bool> resumePendingInstall() async {
+    final path = _pendingApkPath;
+    if (path == null || !File(path).existsSync()) return false;
+    final outcome = await _channel.invokeMethod<Object?>('installApk', {'filePath': path});
+    if (outcome == 'started') {
+      _pendingApkPath = null;
+      return true;
+    }
+    return false;
+  }
+
+  /// Opens [url] in the default browser (desktop).
+  static Future<void> openUrl(String url) async {
+    try {
+      if (Platform.isWindows) {
+        await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [url]);
+      } else if (Platform.isLinux) {
+        await Process.start('xdg-open', [url]);
+      }
+    } catch (_) {}
+  }
+}
+
+enum UpdateKind { installer, selfReplace, openPage }
+
+/// An update problem with a message meant for the user.
+class UpdateException implements Exception {
+  final String message;
+  const UpdateException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+/// Android: the user has to allow "install unknown apps" once. The settings
+/// page is already open; the install continues when SpanCast is back in front.
+class UpdateNeedsPermission extends UpdateException {
+  const UpdateNeedsPermission()
+    : super('Açılan ayarda SpanCast için "Bu kaynaktan izin ver"i açıp geri dönün; kurulum kendiliğinden devam eder.');
 }

@@ -1,6 +1,9 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
+
+#include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -27,6 +30,35 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // Monitor list for the share screen. The ids are the raw EnumDisplayDevices
+  // indexes of active displays, which is what libwebrtc uses as screen source
+  // ids, so Dart can match them with desktopCapturer sources.
+  display_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "app.spancast/display",
+      &flutter::StandardMethodCodec::GetInstance());
+  display_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        if (call.method_name() != "screens") {
+          result->NotImplemented();
+          return;
+        }
+        flutter::EncodableList list;
+        DISPLAY_DEVICEW device;
+        device.cb = sizeof(device);
+        for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &device, 0); ++index) {
+          if (device.StateFlags & DISPLAY_DEVICE_ACTIVE) {
+            flutter::EncodableMap item;
+            item[flutter::EncodableValue("id")] = flutter::EncodableValue(std::to_string(index));
+            item[flutter::EncodableValue("primary")] =
+                flutter::EncodableValue((device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0);
+            list.push_back(flutter::EncodableValue(item));
+          }
+          device.cb = sizeof(device);
+        }
+        result->Success(flutter::EncodableValue(list));
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +72,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  display_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

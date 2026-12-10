@@ -57,12 +57,15 @@ class DeviceUtils {
 
   static bool _keepOn = false;
 
+  /// True while a stream is shown full screen on this device.
+  static bool get isKeepingScreenOn => _keepOn;
+
   /// Prevents the screensaver / sleep while [enable] is true. On Android this
   /// also wakes the screen if the TV screensaver is already showing.
   static Future<void> setKeepScreenOn(bool enable) async {
-    if (kIsWeb || !Platform.isAndroid) return;
     if (_keepOn == enable) return;
     _keepOn = enable;
+    if (kIsWeb || !Platform.isAndroid) return;
     try {
       await _channel.invokeMethod('setKeepScreenOn', {'enable': enable});
     } catch (_) {}

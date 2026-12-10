@@ -1,20 +1,36 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
 import '../core/update/update_service.dart';
+import '../core/utils/device_utils.dart';
 
 class UpdateDialog extends StatefulWidget {
   final AppUpdateInfo updateInfo;
 
-  const UpdateDialog({
-    super.key,
-    required this.updateInfo,
-  });
+  const UpdateDialog({super.key, required this.updateInfo});
 
-  static Future<void> show(BuildContext context, AppUpdateInfo info) {
-    return showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => UpdateDialog(updateInfo: info),
-    );
+  static bool _isShowing = false;
+
+  static Future<void> show(BuildContext context, AppUpdateInfo info) async {
+    if (_isShowing) return;
+    _isShowing = true;
+    try {
+      await showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => UpdateDialog(updateInfo: info),
+      );
+    } finally {
+      _isShowing = false;
+    }
+  }
+
+  /// Background check for long-running sessions (a TV can stay open for
+  /// days). Never interrupts a stream that is on screen.
+  static Future<void> checkQuietly(BuildContext context) async {
+    if (_isShowing || DeviceUtils.isKeepingScreenOn) return;
+    await check(context);
   }
 
   static Future<void> check(BuildContext context, {bool showIfLatest = false}) async {
@@ -41,12 +57,9 @@ class UpdateDialog extends StatefulWidget {
       }
     } catch (e) {
       if (showIfLatest && context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Güncelleme kontrolü başarısız: $e'),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Güncelleme kontrolü başarısız: $e'), backgroundColor: Colors.redAccent));
       }
     }
   }
@@ -55,11 +68,40 @@ class UpdateDialog extends StatefulWidget {
   State<UpdateDialog> createState() => _UpdateDialogState();
 }
 
-class _UpdateDialogState extends State<UpdateDialog> {
+class _UpdateDialogState extends State<UpdateDialog> with WidgetsBindingObserver {
   bool _isDownloading = false;
   double _progress = 0.0;
   String _progressText = '';
   String? _errorMessage;
+  bool _waitingForPermission = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Back from the "install unknown apps" settings page: continue installing.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !_waitingForPermission) return;
+    UpdateService.resumePendingInstall().then((started) {
+      if (!mounted || !started) return;
+      setState(() {
+        _waitingForPermission = false;
+        _errorMessage = null;
+        _isDownloading = true;
+        _progress = 1;
+        _progressText = 'Kurulum başlatılıyor...';
+      });
+    });
+  }
 
   Future<void> _startUpdate() async {
     setState(() {
@@ -83,7 +125,10 @@ class _UpdateDialogState extends State<UpdateDialog> {
         },
       );
 
-      if (mounted) {
+      if (!mounted) return;
+      if (UpdateService.updateKind == UpdateKind.openPage) {
+        Navigator.of(context).pop(); // download page opened in the browser
+      } else {
         setState(() {
           _progressText = 'Kurulum başlatılıyor...';
         });
@@ -92,7 +137,8 @@ class _UpdateDialogState extends State<UpdateDialog> {
       if (mounted) {
         setState(() {
           _isDownloading = false;
-          _errorMessage = e.toString();
+          _waitingForPermission = e is UpdateNeedsPermission;
+          _errorMessage = e is UpdateException ? e.message : 'Güncelleme başarısız: $e';
         });
       }
     }
@@ -122,11 +168,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
           const Expanded(
             child: Text(
               'Yeni Güncelleme Mevcut!',
-              style: TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-                fontSize: 18,
-              ),
+              style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18),
             ),
           ),
         ],
@@ -147,11 +189,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                   ),
                   child: Text(
                     'v${info.version}',
-                    style: const TextStyle(
-                      color: Colors.cyanAccent,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13,
-                    ),
+                    style: const TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 13),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -161,10 +199,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                 ),
                 const Spacer(),
                 if (info.releaseDate.isNotEmpty)
-                  Text(
-                    info.releaseDate,
-                    style: TextStyle(color: Colors.grey[500], fontSize: 11),
-                  ),
+                  Text(info.releaseDate, style: TextStyle(color: Colors.grey[500], fontSize: 11)),
               ],
             ),
             const SizedBox(height: 14),
@@ -201,10 +236,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                     const Icon(Icons.error_outline, color: Colors.redAccent, size: 18),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: Text(
-                        _errorMessage!,
-                        style: const TextStyle(color: Colors.redAccent, fontSize: 12),
-                      ),
+                      child: Text(_errorMessage!, style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
                     ),
                   ],
                 ),
@@ -223,10 +255,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    _progressText,
-                    style: const TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
+                  Text(_progressText, style: const TextStyle(color: Colors.white70, fontSize: 12)),
                   const SizedBox(
                     width: 14,
                     height: 14,
@@ -245,14 +274,24 @@ class _UpdateDialogState extends State<UpdateDialog> {
             child: const Text('Daha Sonra', style: TextStyle(color: Colors.grey)),
           ),
           ElevatedButton.icon(
+            autofocus: true, // TV remote: OK updates right away
             onPressed: _startUpdate,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.cyanAccent,
-              foregroundColor: Colors.black,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            icon: const Icon(Icons.download, size: 18),
-            label: const Text('Şimdi Güncelle', style: TextStyle(fontWeight: FontWeight.bold)),
+            style:
+                ElevatedButton.styleFrom(
+                  backgroundColor: Colors.cyanAccent,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                ).copyWith(
+                  side: WidgetStateProperty.resolveWith(
+                    (s) => s.contains(WidgetState.focused) ? const BorderSide(color: Colors.white, width: 3) : null,
+                  ),
+                ),
+            icon: Icon(UpdateService.updateKind == UpdateKind.openPage ? Icons.open_in_new : Icons.download, size: 18),
+            label: Text(switch (UpdateService.updateKind) {
+              UpdateKind.selfReplace => 'Güncelle ve Yeniden Başlat',
+              UpdateKind.openPage => 'İndirme Sayfasını Aç',
+              UpdateKind.installer => 'Şimdi Güncelle',
+            }, style: const TextStyle(fontWeight: FontWeight.bold)),
           ),
         ] else ...[
           TextButton(
@@ -262,5 +301,27 @@ class _UpdateDialogState extends State<UpdateDialog> {
         ],
       ],
     );
+  }
+}
+
+/// Checks for updates when the screen opens and then every few hours, so a
+/// TV that keeps SpanCast open for days still gets new versions.
+mixin PeriodicUpdateCheck<T extends StatefulWidget> on State<T> {
+  static const Duration interval = Duration(hours: 6);
+  Timer? _updateTimer;
+
+  void startUpdateChecks() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateDialog.check(context);
+    });
+    _updateTimer = Timer.periodic(interval, (_) {
+      if (mounted) UpdateDialog.checkQuietly(context);
+    });
+  }
+
+  @override
+  void dispose() {
+    _updateTimer?.cancel();
+    super.dispose();
   }
 }

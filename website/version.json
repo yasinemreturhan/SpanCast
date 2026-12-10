@@ -1,8 +1,8 @@
 {
-  "version": "0.2.0",
-  "versionCode": 2,
+  "version": "0.2.2",
+  "versionCode": 4,
   "releaseDate": "2026-12-10",
-  "releaseNotes": "SpanCast v0.2.0:\n• Sadeleşen, kumandayla kolay kullanılan TV ekranı\n• QR kodla tek dokunuşla bağlanma\n• Yayın sırasında TV ekran koruyucusu artık açılmıyor\n• Tam ekranda kumandayla ses ayarı\n• Yeni görünüm\n\nÖnemli (Android): v0.1.0 kuruluysa önce eski uygulamayı kaldırıp yeni sürümü kurun. Uygulama yeni bir imzaya geçti.",
+  "releaseNotes": "SpanCast v0.2.2:\n• Bilgisayarda iki net seçenek: Ekranı Çoğalt (TV'de aynısı) ve 2. Ekran Yap (TV ayrı monitör)\n• Uygulama içi güncelleme artık çalışıyor: Android'de tek onayla, Windows'ta kendiliğinden kurup yeniden başlatır\n• Daha sade paylaşım ekranı\n• TV açık kaldıkça birkaç saatte bir güncelleme kontrolü",
   "downloads": {
     "android": "https://spancast.yasinemreturhan.com/SpanCast.apk",
     "windows": "https://spancast.yasinemreturhan.com/SpanCast-Windows-x64.zip",

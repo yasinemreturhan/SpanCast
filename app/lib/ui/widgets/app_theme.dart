@@ -63,14 +63,16 @@ class AppPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: AppColors.surface.withValues(alpha: 0.85),
+    // A Material (not a decorated Container) so ink splashes of buttons and
+    // tiles inside the panel stay visible.
+    return Material(
+      color: AppColors.surface.withValues(alpha: 0.85),
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: borderColor ?? AppColors.border),
+        side: BorderSide(color: borderColor ?? AppColors.border),
       ),
-      child: child,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(padding: padding, child: child),
     );
   }
 }

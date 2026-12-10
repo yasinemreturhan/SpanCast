@@ -1,17 +1,25 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+
 import '../core/client/signaling_client.dart';
 import '../core/discovery/device_model.dart';
 import '../core/discovery/discovery_service.dart';
 import '../core/protocol/pairing_link.dart';
 import '../core/storage/trust_store.dart';
+import '../core/update/update_service.dart';
 import '../core/utils/device_utils.dart';
+import '../core/utils/display_utils.dart';
 import '../core/webrtc/webrtc_manager.dart';
 import 'qr_scan_page.dart';
+import 'widgets/app_theme.dart';
 
+/// "Ekranımı Paylaş": pick a receiver, (on a computer) pick how the screen is
+/// shown – the same picture ("Ekranı Çoğalt") or a separate monitor
+/// ("2. Ekran") – and start. Everything else lives under "Gelişmiş ayarlar".
 class SenderView extends StatefulWidget {
   const SenderView({super.key});
 
@@ -22,34 +30,51 @@ class SenderView extends StatefulWidget {
 class _SenderViewState extends State<SenderView> {
   final TextEditingController _hostController = TextEditingController();
   final TextEditingController _pinController = TextEditingController();
-  final TextEditingController _nameController = TextEditingController(text: 'Telefon/PC');
+  final TextEditingController _nameController = TextEditingController(text: DeviceUtils.deviceName);
 
   SignalingClient? _client;
   WebRtcManager? _webrtc;
   bool _isStreaming = false;
+  bool _isConnecting = false;
   bool _shareSystemAudio = true;
   bool _shareMicrophone = false;
   bool _isSystemAudioMuted = false;
   bool _isMicrophoneMuted = false;
   String? _statusMessage;
-  Timer? _stopwatchTimer;
-  String _currentTimestamp = '';
+  bool _statusIsError = false;
 
-  late final DiscoveryService _discovery;
+  final DiscoveryService _discovery = DiscoveryService();
+  StreamSubscription? _devicesSub;
   TrustStore? _trustStore;
   List<DiscoveredDevice> _discoveredDevices = [];
   String? _selectedDeviceToken;
+  String? _selectedDeviceName;
+  bool _showManualAddress = false;
 
-  List<DesktopCapturerSource> _availableSources = [];
-  String? _selectedSourceId;
+  // Desktop capture
+  ShareMode _mode = ShareMode.mirror;
+  List<DesktopCapturerSource> _screens = [];
+  String? _primaryScreenId;
+  String? _userScreenChoice;
+  bool _loadingScreens = false;
+
   int _targetFps = 30;
   bool _hasMacScreenPermission = true;
   StreamSubscription<PairingLink>? _linkSub;
 
+  bool get _isDesktop => WebRTC.platformIsDesktop;
+  bool get _canScanQr => Platform.isAndroid || Platform.isIOS;
+
+  ShareTarget get _target => DisplayUtils.resolve(
+    mode: _mode,
+    screenIds: _screens.map((s) => s.id).toList(),
+    primaryId: _primaryScreenId,
+    userChoice: _userScreenChoice,
+  );
+
   @override
   void initState() {
     super.initState();
-    _startStopwatch();
     _initDiscovery();
     _linkSub = DeviceUtils.pairingLinks.listen(_applyPairingLink);
     final pending = DeviceUtils.takePendingPairingLink();
@@ -58,93 +83,73 @@ class _SenderViewState extends State<SenderView> {
         if (mounted) _applyPairingLink(pending);
       });
     }
-    if (WebRTC.platformIsDesktop) {
-      _loadDesktopSources();
-    }
-    if (Platform.isMacOS) {
-      _checkMacScreenPermission();
-    }
+    if (_isDesktop) _loadScreens();
+    if (Platform.isMacOS) _checkMacScreenPermission();
   }
 
+  // ---------------------------------------------------------------------------
+  // Setup
+  // ---------------------------------------------------------------------------
+
   Future<void> _checkMacScreenPermission() async {
-    if (Platform.isMacOS) {
-      try {
-        const platform = MethodChannel('app.doscreen/macos_permissions');
-        final hasPerm = await platform.invokeMethod<bool>('hasScreenCapturePermission') ?? true;
-        if (mounted) {
-          setState(() {
-            _hasMacScreenPermission = hasPerm;
-          });
-        }
-      } catch (_) {}
-    }
+    try {
+      const platform = MethodChannel('app.doscreen/macos_permissions');
+      final hasPerm = await platform.invokeMethod<bool>('hasScreenCapturePermission') ?? true;
+      if (mounted) setState(() => _hasMacScreenPermission = hasPerm);
+    } catch (_) {}
   }
 
   Future<void> _requestMacScreenPermission() async {
-    if (Platform.isMacOS) {
-      try {
-        const platform = MethodChannel('app.doscreen/macos_permissions');
-        await platform.invokeMethod('requestScreenCapturePermission');
-        await platform.invokeMethod('openScreenCaptureSettings');
-        await Future.delayed(const Duration(seconds: 1));
-        await _checkMacScreenPermission();
-        await _loadDesktopSources();
-      } catch (_) {}
-    }
+    try {
+      const platform = MethodChannel('app.doscreen/macos_permissions');
+      await platform.invokeMethod('requestScreenCapturePermission');
+      await platform.invokeMethod('openScreenCaptureSettings');
+      await Future.delayed(const Duration(seconds: 1));
+      await _checkMacScreenPermission();
+      await _loadScreens();
+    } catch (_) {}
   }
 
-  Future<void> _loadDesktopSources() async {
+  Future<void> _loadScreens() async {
+    if (_loadingScreens) return;
+    setState(() => _loadingScreens = true);
     try {
-      final sources = await desktopCapturer.getSources(types: [SourceType.Screen]);
+      final sources = await desktopCapturer.getSources(
+        types: [SourceType.Screen],
+        thumbnailSize: ThumbnailSize(320, 180),
+      );
+      final primary = await DisplayUtils.primaryScreenId();
       if (mounted) {
         setState(() {
-          _availableSources = sources;
-          if (sources.isNotEmpty && _selectedSourceId == null) {
-            _selectedSourceId = sources.first.id;
-          }
+          _screens = sources;
+          _primaryScreenId = primary;
         });
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _loadingScreens = false);
+    }
   }
 
   Future<void> _initDiscovery() async {
     _trustStore = await TrustStore.create();
-    _discovery = DiscoveryService();
     await _discovery.startListening();
-
-    _discovery.devicesStream.listen((devices) {
-      if (mounted) {
-        setState(() {
-          _discoveredDevices = devices;
-        });
-      }
+    _devicesSub = _discovery.devicesStream.listen((devices) {
+      if (mounted) setState(() => _discoveredDevices = devices.where((d) => d.role == 'receiver').toList());
     });
+    if (mounted) setState(() {});
   }
-
-  void _startStopwatch() {
-    _stopwatchTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
-      final now = DateTime.now();
-      final ms = now.millisecond.toString().padLeft(3, '0');
-      final s = now.second.toString().padLeft(2, '0');
-      final m = now.minute.toString().padLeft(2, '0');
-      final h = now.hour.toString().padLeft(2, '0');
-      if (mounted) {
-        setState(() => _currentTimestamp = '$h:$m:$s.$ms');
-      }
-    });
-  }
-
-  bool get _canScanQr => Platform.isAndroid || Platform.isIOS;
 
   /// Fills in the receiver from a scanned QR code / opened link and starts
   /// sharing right away when a PIN (or a saved trust token) is available.
   void _applyPairingLink(PairingLink link) {
-    if (_isStreaming) return;
+    if (_isStreaming || _isConnecting) return;
     setState(() {
       _hostController.text = link.host;
       if (link.pin != null) _pinController.text = link.pin!;
       _selectedDeviceToken = _trustStore?.getToken(link.host);
-      _statusMessage = '${link.name ?? link.host} bulundu, bağlanılıyor...';
+      _selectedDeviceName = link.name;
+      _setStatus('${link.name ?? link.host} bulundu, bağlanılıyor...');
     });
     if (link.pin != null || _selectedDeviceToken != null) {
       _startSharing();
@@ -159,21 +164,27 @@ class _SenderViewState extends State<SenderView> {
   void _selectDevice(DiscoveredDevice device) {
     setState(() {
       _hostController.text = device.endpoint;
-      final token = _trustStore?.getToken(device.endpoint);
-      _selectedDeviceToken = token;
-      if (token != null) {
-        _statusMessage = '🔒 Bu cihazla önceden eşleşildi. PIN girmeden bağlanabilirsiniz!';
-      } else {
-        _statusMessage = null;
-      }
+      _selectedDeviceName = device.name;
+      _selectedDeviceToken = _trustStore?.getToken(device.endpoint);
+      _statusMessage = null;
     });
   }
 
+  void _setStatus(String? message, {bool error = false}) {
+    _statusMessage = message;
+    _statusIsError = error;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sharing
+  // ---------------------------------------------------------------------------
+
   Future<void> _startSharing() async {
+    if (_isConnecting || _isStreaming) return;
     if (Platform.isMacOS) {
       await _checkMacScreenPermission();
       if (!_hasMacScreenPermission) {
-        setState(() => _statusMessage = '⚠️ Lütfen macOS Ekran Kaydı İznini onaylayın.');
+        setState(() => _setStatus('Lütfen macOS Ekran Kaydı iznini verin.', error: true));
         await _requestMacScreenPermission();
         return;
       }
@@ -181,32 +192,36 @@ class _SenderViewState extends State<SenderView> {
 
     final host = _hostController.text.trim();
     final pin = _pinController.text.trim();
-    final name = _nameController.text.trim().isEmpty ? 'Cihaz' : _nameController.text.trim();
+    final name = _nameController.text.trim().isEmpty ? DeviceUtils.deviceName : _nameController.text.trim();
     final token = _selectedDeviceToken ?? _trustStore?.getToken(host);
 
     if (host.isEmpty) {
-      setState(() => _statusMessage = 'Lütfen alıcı adresini girin veya listeden seçin.');
+      setState(() => _setStatus('Önce listeden bir TV / ekran seçin.', error: true));
       return;
     }
     if (token == null && !RegExp(r'^\d{6}$').hasMatch(pin)) {
-      setState(() => _statusMessage = 'Lütfen 6 haneli PIN kodunu girin.');
+      setState(() => _setStatus('TV ekranında yazan 6 haneli kodu girin.', error: true));
+      return;
+    }
+    final target = _isDesktop ? _target : const ShareTarget(null);
+    if (target.needsSecondScreen) {
+      setState(() => _setStatus('2. ekran için önce sanal ekranı açın (aşağıdaki adımlar).', error: true));
       return;
     }
 
     setState(() {
-      _statusMessage = token != null
-          ? '🔒 Kayıtlı cihaz olarak bağlanılıyor...'
-          : 'Alıcıya bağlanılıyor...';
+      _isConnecting = true;
+      _setStatus(token != null ? 'Kayıtlı cihaza bağlanılıyor...' : 'Bağlanılıyor...');
     });
 
-    String cleanHost = host.trim();
+    var cleanHost = host;
     if (!cleanHost.startsWith('http://') &&
         !cleanHost.startsWith('https://') &&
         !cleanHost.startsWith('ws://') &&
         !cleanHost.startsWith('wss://')) {
       cleanHost = 'http://$cleanHost';
     }
-    Uri targetUri = Uri.parse(cleanHost);
+    var targetUri = Uri.parse(cleanHost);
     if (!targetUri.hasPort || targetUri.port == 80) {
       targetUri = targetUri.replace(port: 8788);
     }
@@ -218,17 +233,12 @@ class _SenderViewState extends State<SenderView> {
       trustToken: token,
     );
     _client = client;
-
     final webrtc = WebRtcManager(signalingClient: client);
     _webrtc = webrtc;
 
     client.on('_state', (msg) {
-      if (mounted && !_isStreaming) {
-        if (msg.reason == 'connecting') {
-          setState(() => _statusMessage = 'Alıcıya bağlanılıyor...');
-        } else if (msg.reason == 'authenticating') {
-          setState(() => _statusMessage = 'Doğrulanıyor...');
-        }
+      if (mounted && !_isStreaming && msg.reason == 'authenticating') {
+        setState(() => _setStatus('Doğrulanıyor...'));
       }
     });
 
@@ -237,11 +247,10 @@ class _SenderViewState extends State<SenderView> {
       if (issued != null) {
         await _trustStore?.saveToken(host, issued);
       }
-
-      setState(() => _statusMessage = 'Eşleşti! Ekran yakalanıyor...');
+      if (mounted) setState(() => _setStatus('Eşleşti! Ekran hazırlanıyor...'));
       try {
         await webrtc.startScreenCapture(
-          sourceId: _selectedSourceId,
+          sourceId: target.sourceId,
           fps: _targetFps,
           enableAudio: _shareSystemAudio || _shareMicrophone,
           enableSystemAudio: _shareSystemAudio,
@@ -250,25 +259,22 @@ class _SenderViewState extends State<SenderView> {
         if (mounted) {
           setState(() {
             _isStreaming = true;
-            _statusMessage = '🟢 Canlı Yayında';
+            _isConnecting = false;
+            _setStatus(null);
           });
         }
       } catch (e) {
-        if (mounted) {
-          setState(() => _statusMessage = 'Ekran yakalama hatası: $e');
-        }
+        if (mounted) setState(() => _setStatus('Ekran yakalanamadı: $e', error: true));
         _stopSharing();
       }
     });
 
     client.on('answer', (msg) async {
-      final payload = msg.payload as Map<String, dynamic>;
-      await webrtc.handleAnswer(payload);
+      await webrtc.handleAnswer(msg.payload as Map<String, dynamic>);
     });
 
     client.on('ice', (msg) async {
-      final payload = msg.payload as Map<String, dynamic>;
-      await webrtc.addCandidate(payload);
+      await webrtc.addCandidate(msg.payload as Map<String, dynamic>);
     });
 
     client.on('error', (msg) async {
@@ -277,18 +283,15 @@ class _SenderViewState extends State<SenderView> {
         await _trustStore?.removeToken(host);
         _selectedDeviceToken = null;
       }
-
-      final errorMap = {
-        'bad-pin': 'PIN kodu hatalı!',
-        'bad-token': 'Kayıtlı cihaz süresi doldu. Lütfen PIN ile tekrar bağlanın.',
-        'room-full': 'Oda dolu (en fazla 4 kaynak).',
-        'rate-limited': 'Çok fazla hatalı deneme! Lütfen 1 dakika bekleyin.',
-        'receiver-gone': 'Alıcı kapandı.',
-        'connection-failed': 'Alıcıya bağlanılamadı. IP adresini ve alıcının açık olduğunu kontrol edin.',
+      const errorMap = {
+        'bad-pin': 'Kod hatalı. TV ekranındaki 6 haneli kodu kontrol edin.',
+        'bad-token': 'Kayıt süresi doldu. Lütfen TV\'deki kodla tekrar bağlanın.',
+        'room-full': 'Bu TV\'ye şu an en fazla 4 cihaz yansıtabilir.',
+        'rate-limited': 'Çok fazla hatalı deneme. 1 dakika bekleyip tekrar deneyin.',
+        'receiver-gone': 'TV bağlantıyı kapattı.',
+        'connection-failed': 'TV\'ye ulaşılamadı. TV\'de SpanCast açık mı, iki cihaz aynı Wi-Fi\'da mı?',
       };
-      if (mounted) {
-        setState(() => _statusMessage = '❌ ${errorMap[reason] ?? reason}');
-      }
+      if (mounted) setState(() => _setStatus(errorMap[reason] ?? reason, error: true));
       _stopSharing();
     });
 
@@ -301,794 +304,892 @@ class _SenderViewState extends State<SenderView> {
     _client = null;
     _webrtc = null;
     if (mounted) {
-      setState(() => _isStreaming = false);
+      setState(() {
+        _isStreaming = false;
+        _isConnecting = false;
+      });
     }
   }
 
   @override
   void dispose() {
     _linkSub?.cancel();
+    _devicesSub?.cancel();
     _discovery.dispose();
-    _stopwatchTimer?.cancel();
-    _stopSharing();
+    // Close the stream without setState (the element is being torn down).
+    _client?.close();
+    _webrtc?.dispose();
     _hostController.dispose();
     _pinController.dispose();
     _nameController.dispose();
     super.dispose();
   }
 
+  // ---------------------------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------------------------
+
   @override
   Widget build(BuildContext context) {
     return Center(
       child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 560),
-          child: Card(
-            color: const Color(0xFF141B2E),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-              side: const BorderSide(color: Color(0x1FFFFFFF)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Icon(Icons.screen_share, size: 50, color: Colors.blueAccent),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'Ekran Paylaş (Gönderici)',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 18),
+          constraints: const BoxConstraints(maxWidth: 620),
+          child: _isStreaming ? _buildStreaming() : _buildSetup(),
+        ),
+      ),
+    );
+  }
 
-                  // Discovered devices panel
-                  if (!_isStreaming) ...[
-                    if (_canScanQr) ...[
-                      FilledButton.icon(
-                        onPressed: _scanQr,
-                        icon: const Icon(Icons.qr_code_scanner),
-                        label: const Text('QR Okut ve Bağlan'),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                          textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                    ],
-                    _buildDiscoveredDevicesList(),
-                    const SizedBox(height: 18),
-                  ],
+  Widget _buildSetup() {
+    final target = _isDesktop ? _target : const ShareTarget(null);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (Platform.isMacOS && !_hasMacScreenPermission) ...[_buildMacPermissionWarning(), const SizedBox(height: 14)],
+        _Section(
+          step: 1,
+          title: 'Hangi ekrana yansıtılsın?',
+          trailing: _discoveredDevices.isEmpty ? const _Searching() : null,
+          child: _buildDevicePicker(),
+        ),
+        if (_isDesktop) ...[
+          const SizedBox(height: 14),
+          _Section(step: 2, title: 'Nasıl görünsün?', child: _buildModePicker(target)),
+        ],
+        if (_statusMessage != null) ...[
+          const SizedBox(height: 14),
+          _StatusBanner(text: _statusMessage!, error: _statusIsError),
+        ],
+        const SizedBox(height: 16),
+        _buildStartButton(target),
+        const SizedBox(height: 12),
+        _buildAdvanced(),
+      ],
+    );
+  }
 
-                  if (Platform.isMacOS && !_hasMacScreenPermission) ...[
-                    _buildMacPermissionWarning(),
-                    const SizedBox(height: 16),
-                  ],
+  // --- Step 1: receiver ------------------------------------------------------
 
-                  if (_statusMessage != null) ...[
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: _isStreaming ? Colors.green.withValues(alpha: 0.15) : Colors.cyan.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: _isStreaming ? Colors.greenAccent : Colors.cyanAccent,
-                        ),
-                      ),
-                      child: Text(
-                        _statusMessage!,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: _isStreaming ? Colors.greenAccent : Colors.cyanAccent,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-
-                  if (!_isStreaming) ...[
-                    TextField(
-                      controller: _hostController,
-                      style: const TextStyle(color: Colors.white),
-                      onChanged: (val) {
-                        setState(() {
-                          _selectedDeviceToken = _trustStore?.getToken(val.trim());
-                        });
-                      },
-                      decoration: InputDecoration(
-                        labelText: 'Alıcı Adresi (IP:Port)',
-                        hintText: '192.168.1.100:8788',
-                        hintStyle: TextStyle(color: Colors.grey[600]),
-                        labelStyle: const TextStyle(color: Colors.blueAccent),
-                        prefixIcon: const Icon(Icons.wifi, color: Colors.blueAccent),
-                        suffixIcon: _selectedDeviceToken != null
-                            ? const Tooltip(
-                                message: 'Kayıtlı Güvenilen Cihaz (PIN Gerekmez)',
-                                child: Icon(Icons.verified, color: Colors.cyanAccent),
-                              )
-                            : null,
-                        filled: true,
-                        fillColor: const Color(0xFF0A0F1E),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    if (_selectedDeviceToken == null) ...[
-                      TextField(
-                        controller: _pinController,
-                        keyboardType: TextInputType.number,
-                        maxLength: 6,
-                        style: const TextStyle(color: Colors.white, letterSpacing: 6, fontSize: 18),
-                        decoration: InputDecoration(
-                          labelText: 'Eşleşme PIN Kodu (6 Hane)',
-                          counterText: '',
-                          labelStyle: const TextStyle(color: Colors.blueAccent),
-                          prefixIcon: const Icon(Icons.pin, color: Colors.blueAccent),
-                          filled: true,
-                          fillColor: const Color(0xFF0A0F1E),
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                    ],
-                    TextField(
-                      controller: _nameController,
-                      style: const TextStyle(color: Colors.white),
-                      decoration: InputDecoration(
-                        labelText: 'Cihaz Adı',
-                        labelStyle: const TextStyle(color: Colors.white70),
-                        prefixIcon: const Icon(Icons.devices, color: Colors.white70),
-                        filled: true,
-                        fillColor: const Color(0xFF0A0F1E),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    _buildSourceSelector(),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF0A0F1E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Padding(
-                            padding: EdgeInsets.only(top: 4, bottom: 2),
-                            child: Text(
-                              'SES SEÇENEKLERİ',
-                              style: TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1),
-                            ),
-                          ),
-                          CheckboxListTile(
-                            value: _shareSystemAudio,
-                            onChanged: (v) => setState(() => _shareSystemAudio = v ?? true),
-                            title: const Text('Medya / Sistem Sesi', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
-                            subtitle: const Text('Video, müzik ve oyun sesleri aktarılır', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                            secondary: const Icon(Icons.volume_up, color: Colors.cyanAccent),
-                            activeColor: Colors.blueAccent,
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                          CheckboxListTile(
-                            value: _shareMicrophone,
-                            onChanged: (v) => setState(() => _shareMicrophone = v ?? false),
-                            title: const Text('Mikrofon Sesi', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
-                            subtitle: const Text('Kendi konuşmanız ve ortam sesi aktarılır', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                            secondary: const Icon(Icons.mic, color: Colors.orangeAccent),
-                            activeColor: Colors.blueAccent,
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF0A0F1E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Padding(
-                            padding: EdgeInsets.only(bottom: 6),
-                            child: Text(
-                              'YAYIN MODU & SENKRONİZASYON',
-                              style: TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1),
-                            ),
-                          ),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: InkWell(
-                                  onTap: () => setState(() => _targetFps = 30),
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                                    decoration: BoxDecoration(
-                                      color: _targetFps == 30 ? Colors.cyan.withValues(alpha: 0.15) : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(
-                                        color: _targetFps == 30 ? Colors.cyanAccent : Colors.white24,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      children: [
-                                        Row(
-                                          mainAxisAlignment: MainAxisAlignment.center,
-                                          children: [
-                                            Icon(Icons.movie, size: 16, color: _targetFps == 30 ? Colors.cyanAccent : Colors.grey),
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              '30 FPS',
-                                              style: TextStyle(
-                                                color: _targetFps == 30 ? Colors.cyanAccent : Colors.white70,
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 13,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          'Film / TV Senkron',
-                                          style: TextStyle(
-                                            color: _targetFps == 30 ? Colors.white70 : Colors.grey,
-                                            fontSize: 11,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: InkWell(
-                                  onTap: () => setState(() => _targetFps = 60),
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                                    decoration: BoxDecoration(
-                                      color: _targetFps == 60 ? Colors.cyan.withValues(alpha: 0.15) : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(
-                                        color: _targetFps == 60 ? Colors.cyanAccent : Colors.white24,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      children: [
-                                        Row(
-                                          mainAxisAlignment: MainAxisAlignment.center,
-                                          children: [
-                                            Icon(Icons.sports_esports, size: 16, color: _targetFps == 60 ? Colors.cyanAccent : Colors.grey),
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              '60 FPS',
-                                              style: TextStyle(
-                                                color: _targetFps == 60 ? Colors.cyanAccent : Colors.white70,
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 13,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          'Oyun / Akıcı Hız',
-                                          style: TextStyle(
-                                            color: _targetFps == 60 ? Colors.white70 : Colors.grey,
-                                            fontSize: 11,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    ElevatedButton.icon(
-                      onPressed: _startSharing,
-                      icon: Icon(_selectedDeviceToken != null ? Icons.bolt : Icons.play_arrow),
-                      label: Text(
-                        _selectedDeviceToken != null
-                            ? 'Tek Tıkla Yayını Başlat (PIN Yok)'
-                            : 'Yayını Başlat',
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _selectedDeviceToken != null ? Colors.cyan : Colors.blueAccent,
-                        foregroundColor: _selectedDeviceToken != null ? Colors.black : Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                  ] else ...[
-                    // Live Audio Controls while Streaming
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      margin: const EdgeInsets.only(bottom: 16),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF0A0F1E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Column(
-                        children: [
-                          const Text('CANLI SES KONTROLÜ', style: TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold)),
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () {
-                                    setState(() => _isSystemAudioMuted = !_isSystemAudioMuted);
-                                    _webrtc?.setSystemAudioEnabled(!_isSystemAudioMuted);
-                                  },
-                                  icon: Icon(
-                                    _isSystemAudioMuted ? Icons.volume_off : Icons.volume_up,
-                                    color: _isSystemAudioMuted ? Colors.redAccent : Colors.cyanAccent,
-                                    size: 18,
-                                  ),
-                                  label: Text(
-                                    _isSystemAudioMuted ? 'Medya Kapalı' : 'Medya Açık',
-                                    style: TextStyle(
-                                      color: _isSystemAudioMuted ? Colors.redAccent : Colors.cyanAccent,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    side: BorderSide(color: _isSystemAudioMuted ? Colors.redAccent : Colors.cyanAccent),
-                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () {
-                                    setState(() => _isMicrophoneMuted = !_isMicrophoneMuted);
-                                    _webrtc?.setMicrophoneEnabled(!_isMicrophoneMuted);
-                                  },
-                                  icon: Icon(
-                                    _isMicrophoneMuted ? Icons.mic_off : Icons.mic,
-                                    color: _isMicrophoneMuted ? Colors.redAccent : Colors.orangeAccent,
-                                    size: 18,
-                                  ),
-                                  label: Text(
-                                    _isMicrophoneMuted ? 'Mic Kapalı' : 'Mic Açık',
-                                    style: TextStyle(
-                                      color: _isMicrophoneMuted ? Colors.redAccent : Colors.orangeAccent,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    side: BorderSide(color: _isMicrophoneMuted ? Colors.redAccent : Colors.orangeAccent),
-                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    ElevatedButton.icon(
-                      onPressed: _stopSharing,
-                      icon: const Icon(Icons.stop),
-                      label: const Text('Yayını Durdur'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.redAccent,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 24),
-                  // Gecikme ölçüm kronometresi (camdan-cama ölçüm için)
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0A0F1E),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.white12),
-                    ),
-                    child: Column(
-                      children: [
-                        const Text(
-                          'Milisaniye Hassasiyetinde Saat (Gecikme Testi)',
-                          style: TextStyle(color: Colors.grey, fontSize: 11),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _currentTimestamp,
-                          style: const TextStyle(
-                            color: Colors.yellowAccent,
-                            fontSize: 20,
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
+  Widget _buildDevicePicker() {
+    final host = _hostController.text.trim();
+    final needsPin = host.isNotEmpty && _selectedDeviceToken == null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_canScanQr) ...[
+          FilledButton.icon(
+            onPressed: _isConnecting ? null : _scanQr,
+            icon: const Icon(Icons.qr_code_scanner),
+            label: const Text('TV\'deki QR Kodu Okut'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
           ),
+          const SizedBox(height: 12),
+        ],
+        if (_discoveredDevices.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 6),
+            child: Text(
+              'TV\'de SpanCast\'i açın; aynı Wi-Fi\'daki ekranlar burada kendiliğinden görünür.',
+              style: TextStyle(color: AppColors.textMuted, fontSize: 13, height: 1.4),
+            ),
+          )
+        else
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              for (final dev in _discoveredDevices)
+                _DeviceTile(
+                  name: dev.name,
+                  subtitle: _trustStore?.getToken(dev.endpoint) != null ? 'Kayıtlı · kod gerekmez' : dev.host,
+                  selected: host == dev.endpoint,
+                  trusted: _trustStore?.getToken(dev.endpoint) != null,
+                  onTap: () => _selectDevice(dev),
+                ),
+            ],
+          ),
+        if (needsPin) ...[
+          const SizedBox(height: 14),
+          TextField(
+            controller: _pinController,
+            keyboardType: TextInputType.number,
+            maxLength: 6,
+            textAlign: TextAlign.center,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            style: const TextStyle(color: Colors.white, letterSpacing: 10, fontSize: 24, fontWeight: FontWeight.w700),
+            decoration: _inputDecoration(
+              label: 'TV ekranındaki 6 haneli kod',
+              icon: Icons.pin_outlined,
+            ).copyWith(counterText: ''),
+            onSubmitted: (_) => _startSharing(),
+          ),
+        ],
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: () => setState(() => _showManualAddress = !_showManualAddress),
+            icon: Icon(_showManualAddress ? Icons.expand_less : Icons.expand_more, size: 18),
+            label: const Text('TV listede yok mu? Adresle bağlan'),
+            style: TextButton.styleFrom(foregroundColor: AppColors.textMuted),
+          ),
         ),
+        if (_showManualAddress)
+          TextField(
+            controller: _hostController,
+            style: const TextStyle(color: Colors.white),
+            onChanged: (val) => setState(() {
+              _selectedDeviceToken = _trustStore?.getToken(val.trim());
+              _selectedDeviceName = null;
+            }),
+            decoration: _inputDecoration(
+              label: 'TV adresi (TV ekranında yazar)',
+              hint: '192.168.1.100:8788',
+              icon: Icons.wifi,
+            ),
+          ),
+      ],
+    );
+  }
+
+  // --- Step 2: mirror / extend (desktop) --------------------------------------
+
+  Widget _buildModePicker(ShareTarget target) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: _ModeCard(
+                  icon: Icons.content_copy_rounded,
+                  title: 'Ekranı Çoğalt',
+                  text: 'TV\'de bilgisayarınızın aynısı görünür.',
+                  selected: _mode == ShareMode.mirror,
+                  onTap: () => setState(() {
+                    _mode = ShareMode.mirror;
+                    _userScreenChoice = null;
+                  }),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _ModeCard(
+                  icon: Icons.add_to_queue_rounded,
+                  title: '2. Ekran Yap',
+                  text: 'TV ayrı bir monitör olur, pencereleri TV\'ye sürüklersiniz.',
+                  selected: _mode == ShareMode.extend,
+                  onTap: () {
+                    setState(() {
+                      _mode = ShareMode.extend;
+                      _userScreenChoice = null;
+                    });
+                    _loadScreens(); // a virtual screen may have just been added
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_mode == ShareMode.extend && target.needsSecondScreen) ...[
+          const SizedBox(height: 14),
+          _buildSecondScreenSetup(),
+        ] else if (_screens.length > 1) ...[
+          const SizedBox(height: 14),
+          _buildScreenThumbnails(target),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSecondScreenSetup() {
+    final isMac = Platform.isMacOS;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.warning.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.warning.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Bilgisayarınızda tek ekran var',
+            style: TextStyle(color: AppColors.warning, fontWeight: FontWeight.w700, fontSize: 15),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            isMac
+                ? 'TV\'yi 2. ekran yapmak için Mac\'te bir sanal ekran açılmalı (tek seferlik):'
+                : 'TV\'yi 2. ekran yapmak için Windows\'ta bir sanal ekran açılmalı (tek seferlik):',
+            style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          _NumberedLine(
+            1,
+            isMac
+                ? 'Ücretsiz BetterDisplay\'i indirip açın, "Create Virtual Screen" deyin.'
+                : 'Ücretsiz "Virtual Display Driver"ı indirip kurun.',
+          ),
+          _NumberedLine(
+            2,
+            isMac
+                ? 'Ekran ayarlarında yeni ekranın "Genişlet" olarak durduğundan emin olun.'
+                : 'Ekran ayarlarında "Bu ekranları genişlet"i seçin.',
+          ),
+          const _NumberedLine(3, 'Buraya dönüp "Ekranları Yenile"ye basın, sonra yayını başlatın.'),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () => UpdateService.openUrl(DisplayUtils.virtualDisplayUrl),
+                icon: const Icon(Icons.download, size: 18),
+                label: Text(isMac ? 'BetterDisplay İndir' : 'Sanal Ekranı İndir'),
+              ),
+              OutlinedButton.icon(
+                onPressed: DisplayUtils.openDisplaySettings,
+                icon: const Icon(Icons.settings_outlined, size: 18),
+                label: const Text('Ekran Ayarları'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _loadingScreens ? null : _loadScreens,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Ekranları Yenile'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildScreenThumbnails(ShareTarget target) {
+    final selectedId = target.sourceId ?? _primaryScreenId ?? (_screens.isNotEmpty ? _screens.first.id : null);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Paylaşılacak monitör',
+                style: TextStyle(color: AppColors.textMuted, fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.refresh, size: 18, color: AppColors.textMuted),
+              tooltip: 'Ekranları Yenile',
+              onPressed: _loadingScreens ? null : _loadScreens,
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (var i = 0; i < _screens.length; i++)
+              _ScreenThumb(
+                label: _screens[i].id == _primaryScreenId ? 'Ekran ${i + 1} · Ana' : 'Ekran ${i + 1}',
+                image: _screens[i].thumbnail,
+                selected: _screens[i].id == selectedId,
+                onTap: () => setState(() => _userScreenChoice = _screens[i].id),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  // --- Start -----------------------------------------------------------------
+
+  Widget _buildStartButton(ShareTarget target) {
+    final String label;
+    if (_isConnecting) {
+      label = 'Bağlanılıyor...';
+    } else if (!_isDesktop) {
+      label = 'Yansıtmayı Başlat';
+    } else if (_mode == ShareMode.extend) {
+      label = '2. Ekran Olarak Başlat';
+    } else {
+      label = 'Ekranı Çoğalt ve Başlat';
+    }
+    final blocked = _isConnecting || (_isDesktop && target.needsSecondScreen);
+    return FilledButton.icon(
+      onPressed: blocked ? null : _startSharing,
+      icon: _isConnecting
+          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+          : const Icon(Icons.cast_rounded),
+      label: Text(label),
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(vertical: 18),
+        textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+    );
+  }
+
+  // --- Advanced ---------------------------------------------------------------
+
+  Widget _buildAdvanced() {
+    return Theme(
+      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+      child: Material(
+        color: AppColors.surface.withValues(alpha: 0.6),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: AppColors.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ExpansionTile(
+          leading: const Icon(Icons.tune, color: AppColors.textMuted),
+          title: const Text('Gelişmiş ayarlar', style: TextStyle(color: Colors.white70, fontSize: 14)),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _nameController,
+              style: const TextStyle(color: Colors.white),
+              decoration: _inputDecoration(label: 'TV\'de görünecek adınız', icon: Icons.badge_outlined),
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              value: _shareSystemAudio,
+              onChanged: (v) => setState(() => _shareSystemAudio = v),
+              title: const Text('Bilgisayar / telefon sesi', style: TextStyle(color: Colors.white, fontSize: 14)),
+              subtitle: const Text('Video, müzik ve oyun sesleri TV\'den çıkar', style: TextStyle(fontSize: 12)),
+              secondary: const Icon(Icons.volume_up_outlined),
+              contentPadding: EdgeInsets.zero,
+            ),
+            SwitchListTile(
+              value: _shareMicrophone,
+              onChanged: (v) => setState(() => _shareMicrophone = v),
+              title: const Text('Mikrofon', style: TextStyle(color: Colors.white, fontSize: 14)),
+              subtitle: const Text('Konuşmanız TV\'den duyulur', style: TextStyle(fontSize: 12)),
+              secondary: const Icon(Icons.mic_none),
+              contentPadding: EdgeInsets.zero,
+            ),
+            const SizedBox(height: 8),
+            const Text('Akıcılık', style: TextStyle(color: AppColors.textMuted, fontSize: 13)),
+            const SizedBox(height: 6),
+            SegmentedButton<int>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: 30, label: Text('30 FPS · Film')),
+                ButtonSegment(value: 60, label: Text('60 FPS · Oyun')),
+              ],
+              selected: {_targetFps},
+              onSelectionChanged: (s) => setState(() => _targetFps = s.first),
+            ),
+            const SizedBox(height: 14),
+            const _LatencyClock(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --- Streaming ----------------------------------------------------------------
+
+  Widget _buildStreaming() {
+    final target = _selectedDeviceName ?? _hostController.text.trim();
+    final modeText = !_isDesktop
+        ? 'Ekranınız yansıtılıyor'
+        : (_mode == ShareMode.extend ? 'TV 2. ekran olarak kullanılıyor' : 'Ekranınız çoğaltılıyor');
+    return AppPanel(
+      borderColor: AppColors.success.withValues(alpha: 0.5),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Icon(Icons.cast_connected_rounded, color: AppColors.success, size: 56),
+          const SizedBox(height: 12),
+          Text(
+            'Yayında: $target',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            modeText,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: AppColors.textMuted, fontSize: 14),
+          ),
+          if (_isDesktop && _mode == ShareMode.extend) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'Pencereleri farenizle ekranın kenarından TV\'ye sürükleyin.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppColors.textMuted, fontSize: 13),
+            ),
+          ],
+          const SizedBox(height: 22),
+          Row(
+            children: [
+              if (_shareSystemAudio)
+                Expanded(
+                  child: _ToggleChip(
+                    on: !_isSystemAudioMuted,
+                    onIcon: Icons.volume_up,
+                    offIcon: Icons.volume_off,
+                    onText: 'Ses açık',
+                    offText: 'Ses kapalı',
+                    onTap: () {
+                      setState(() => _isSystemAudioMuted = !_isSystemAudioMuted);
+                      _webrtc?.setSystemAudioEnabled(!_isSystemAudioMuted);
+                    },
+                  ),
+                ),
+              if (_shareSystemAudio && _shareMicrophone) const SizedBox(width: 10),
+              if (_shareMicrophone)
+                Expanded(
+                  child: _ToggleChip(
+                    on: !_isMicrophoneMuted,
+                    onIcon: Icons.mic,
+                    offIcon: Icons.mic_off,
+                    onText: 'Mikrofon açık',
+                    offText: 'Mikrofon kapalı',
+                    onTap: () {
+                      setState(() => _isMicrophoneMuted = !_isMicrophoneMuted);
+                      _webrtc?.setMicrophoneEnabled(!_isMicrophoneMuted);
+                    },
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: _stopSharing,
+            icon: const Icon(Icons.stop_rounded),
+            label: const Text('Yayını Durdur'),
+            style: FilledButton.styleFrom(
+              backgroundColor: AppColors.danger,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            ),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildMacPermissionWarning() {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.amber.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.amberAccent),
-      ),
+    return _StatusBanner(
+      text: 'Mac ekranını paylaşmak için SpanCast\'e "Ekran Kaydı" izni verilmeli.',
+      error: true,
+      action: TextButton(onPressed: _requestMacScreenPermission, child: const Text('İzni Aç')),
+    );
+  }
+
+  InputDecoration _inputDecoration({required String label, String? hint, IconData? icon}) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      prefixIcon: icon != null ? Icon(icon, color: AppColors.textMuted) : null,
+      filled: true,
+      fillColor: AppColors.background,
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Small widgets
+// -----------------------------------------------------------------------------
+
+class _Section extends StatelessWidget {
+  final int step;
+  final String title;
+  final Widget child;
+  final Widget? trailing;
+
+  const _Section({required this.step, required this.title, required this.child, this.trailing});
+
+  @override
+  Widget build(BuildContext context) {
+    return AppPanel(
+      padding: const EdgeInsets.all(18),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.warning_amber_rounded, color: Colors.amberAccent, size: 22),
-              SizedBox(width: 8),
-              Expanded(
+              Container(
+                width: 26,
+                height: 26,
+                alignment: Alignment.center,
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(colors: [AppColors.accent, AppColors.accentAlt]),
+                  shape: BoxShape.circle,
+                ),
                 child: Text(
-                  'macOS Ekran Kaydı İzni Gerekli',
-                  style: TextStyle(
-                    color: Colors.amberAccent,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                  ),
+                  '$step',
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Mac ekranınızı TV\'ye yansıtabilmek için sisteminizin SpanCast uygulamasına ekran kaydı izni vermesi gerekmektedir. İzin vermezseniz ekran paylaşımı başlatılamaz.',
-            style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: _requestMacScreenPermission,
-              icon: const Icon(Icons.settings, size: 16),
-              label: const Text('Ekran Kaydı İznini Aç (Sistem Ayarları)'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.amber,
-                foregroundColor: Colors.black,
-                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                textStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDiscoveredDevicesList() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text(
-              'AĞDAKİ CİHAZLAR (OTOMATİK KEŞİF)',
-              style: TextStyle(color: Colors.cyanAccent, fontSize: 12, fontWeight: FontWeight.bold, letterSpacing: 1),
-            ),
-            Row(
-              children: [
-                SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.cyanAccent.withValues(alpha: 0.6)),
-                ),
-                const SizedBox(width: 6),
-                const Text('Aranıyor...', style: TextStyle(color: Colors.grey, fontSize: 11)),
-              ],
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        if (_discoveredDevices.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFF0A0F1E),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white12),
-            ),
-            child: const Row(
-              children: [
-                Icon(Icons.wifi_find, color: Colors.grey, size: 20),
-                SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Aynı Wi-Fi ağında açık bir SpanCast alıcısı bekleniyor...',
-                    style: TextStyle(color: Colors.grey, fontSize: 12),
-                  ),
-                ),
-              ],
-            ),
-          )
-        else
-          SizedBox(
-            height: 72,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: _discoveredDevices.length,
-              separatorBuilder: (context, index) => const SizedBox(width: 8),
-              itemBuilder: (_, i) {
-                final dev = _discoveredDevices[i];
-                final isSelected = _hostController.text.trim() == dev.endpoint;
-                final isTrusted = _trustStore?.getToken(dev.endpoint) != null;
-
-                return InkWell(
-                  onTap: () => _selectDevice(dev),
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: isSelected ? Colors.cyan.withValues(alpha: 0.2) : const Color(0xFF0A0F1E),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: isSelected ? Colors.cyanAccent : (isTrusted ? Colors.greenAccent.withValues(alpha: 0.6) : Colors.white12),
-                        width: isSelected ? 2 : 1,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          dev.role == 'receiver' ? Icons.tv : Icons.devices,
-                          color: isSelected ? Colors.cyanAccent : Colors.white70,
-                          size: 24,
-                        ),
-                        const SizedBox(width: 10),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Row(
-                              children: [
-                                Text(
-                                  dev.name,
-                                  style: TextStyle(
-                                    color: isSelected ? Colors.cyanAccent : Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                if (isTrusted) ...[
-                                  const SizedBox(width: 4),
-                                  const Icon(Icons.verified, color: Colors.greenAccent, size: 14),
-                                ],
-                              ],
-                            ),
-                            Text(
-                              dev.endpoint,
-                              style: const TextStyle(color: Colors.grey, fontSize: 11),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildSourceSelector() {
-    if (!WebRTC.platformIsDesktop || _availableSources.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text(
-              'Paylaşılacak Ekran / Monitör',
-              style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold, fontSize: 13),
-            ),
-            IconButton(
-              icon: const Icon(Icons.refresh, size: 18, color: Colors.grey),
-              tooltip: 'Ekranları Yenile',
-              onPressed: _loadDesktopSources,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        DropdownButtonFormField<String>(
-          initialValue: _selectedSourceId,
-          dropdownColor: const Color(0xFF141B2E),
-          decoration: InputDecoration(
-            prefixIcon: const Icon(Icons.monitor, color: Colors.blueAccent),
-            filled: true,
-            fillColor: const Color(0xFF0A0F1E),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-          ),
-          items: _availableSources.map((src) {
-            final isScreen = src.type == SourceType.Screen;
-            return DropdownMenuItem<String>(
-              value: src.id,
-              child: Row(
-                children: [
-                  Icon(isScreen ? Icons.desktop_windows : Icons.web_asset, size: 18, color: Colors.cyanAccent),
-                  const SizedBox(width: 8),
-                  Text(
-                    src.name.isNotEmpty ? src.name : 'Ekran ${src.id}',
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                  ),
-                ],
-              ),
-            );
-          }).toList(),
-          onChanged: (val) {
-            setState(() => _selectedSourceId = val);
-          },
-        ),
-        const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: (_availableSources.length > 1)
-                ? Colors.green.withValues(alpha: 0.15)
-                : const Color(0xFF141B2E),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: (_availableSources.length > 1)
-                  ? Colors.greenAccent
-                  : Colors.cyanAccent.withValues(alpha: 0.3),
-            ),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                (_availableSources.length > 1) ? Icons.check_circle : Icons.help_outline,
-                color: (_availableSources.length > 1) ? Colors.greenAccent : Colors.cyanAccent,
-                size: 22,
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      (_availableSources.length > 1)
-                          ? 'Çoklu Ekran Aktif (${_availableSources.length} Monitör Bulundu)'
-                          : 'TV veya Tableti 2. Monitör Yapma',
-                      style: TextStyle(
-                        color: (_availableSources.length > 1) ? Colors.greenAccent : Colors.white,
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      (_availableSources.length > 1)
-                          ? 'Yukarıdaki menüden 2. ekranınızı seçip TV\'ye aktarabilirsiniz'
-                          : 'BetterDisplay veya Dummy HDMI ile bağımsız masaüstü oluşturma',
-                      style: const TextStyle(color: Colors.grey, fontSize: 11),
-                    ),
-                  ],
+                child: Text(
+                  title,
+                  style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
                 ),
               ),
-              TextButton(
-                onPressed: _showVirtualDisplayGuide,
-                style: TextButton.styleFrom(
-                  foregroundColor: Colors.cyanAccent,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                ),
-                child: const Text('Rehber', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-              ),
+              ?trailing,
             ],
           ),
-        ),
-        const SizedBox(height: 14),
+          const SizedBox(height: 14),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+class _Searching extends StatelessWidget {
+  const _Searching();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+        SizedBox(width: 6),
+        Text('Aranıyor', style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
       ],
     );
   }
+}
 
-  void _showVirtualDisplayGuide() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF141B2E),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0x1FFFFFFF)),
+class _DeviceTile extends StatelessWidget {
+  final String name;
+  final String subtitle;
+  final bool selected;
+  final bool trusted;
+  final VoidCallback onTap;
+
+  const _DeviceTile({
+    required this.name,
+    required this.subtitle,
+    required this.selected,
+    required this.trusted,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Ink(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: selected ? AppColors.accent.withValues(alpha: 0.15) : AppColors.background,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: selected ? AppColors.accent : AppColors.border, width: selected ? 2 : 1),
         ),
-        title: Row(
-          children: const [
-            Icon(Icons.desktop_windows, color: Colors.cyanAccent),
-            SizedBox(width: 10),
-            Text('🖥️ 2. Monitör Yapma Rehberi', style: TextStyle(color: Colors.white, fontSize: 17)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.tv_rounded, color: selected ? AppColors.accent : Colors.white70, size: 28),
+            const SizedBox(width: 12),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      name,
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 15),
+                    ),
+                    if (trusted) ...[
+                      const SizedBox(width: 6),
+                      const Icon(Icons.verified, color: AppColors.success, size: 16),
+                    ],
+                  ],
+                ),
+                Text(subtitle, style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
+              ],
+            ),
+            if (selected) ...[
+              const SizedBox(width: 10),
+              const Icon(Icons.check_circle, color: AppColors.accent, size: 20),
+            ],
           ],
         ),
-        content: SizedBox(
-          width: 480,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: const [
-                Text(
-                  'Televizyonu veya tableti ana ekranınızı aynalamak yerine tamamen bağımsız bir 2. monitör olarak kullanabilirsiniz:',
-                  style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
-                ),
-                SizedBox(height: 14),
-                Text(
-                  '🪟 Windows 10 / 11:',
-                  style: TextStyle(color: Colors.blueAccent, fontWeight: FontWeight.bold, fontSize: 14),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  '1. Açık kaynaklı Virtual Display Driver (IddCx VDD) ile sanal bir ekran açın (veya 2. fiziksel monitörünüzü bağlayın).\n'
-                  '2. Windows Ayarları -> Sistem -> Ekran -> "Bu ekranları genişlet" (Extend) seçeneğini seçin.\n'
-                  '3. SpanCast üzerindeki "Ekranları Yenile" butonuna basın ve listeden "Ekran 2"yi seçin.\n'
-                  '4. TV\'ye yayını başlatın! Artık TV\'niz bağımsız 2. ekranınızdır.',
-                  style: TextStyle(color: Colors.white60, fontSize: 12, height: 1.4),
-                ),
-                SizedBox(height: 14),
-                Text(
-                  '🍎 macOS (Mac):',
-                  style: TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 14),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  '1. Ücretsiz BetterDisplay veya FluffyDisplay uygulamasını açın ve "Create Virtual Screen" deyin (veya Mac\'inize donanımsal bir Dummy HDMI fişi takın).\n'
-                  '2. macOS anında yeni bir genişletilmiş masaüstü oluşturacaktır.\n'
-                  '3. SpanCast bu ekranı doğrudan algılayıp yukarıdaki listede "Ekran 2" olarak gösterir.\n'
-                  '4. Ekran 2\'yi seçip TV\'ye yayını başlatın!',
-                  style: TextStyle(color: Colors.white60, fontSize: 12, height: 1.4),
+      ),
+    );
+  }
+}
+
+class _ModeCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String text;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _ModeCard({
+    required this.icon,
+    required this.title,
+    required this.text,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(16),
+      child: Ink(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: selected ? AppColors.accent.withValues(alpha: 0.12) : AppColors.background,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: selected ? AppColors.accent : AppColors.border, width: selected ? 2 : 1),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, color: selected ? AppColors.accent : Colors.white70, size: 26),
+                const Spacer(),
+                Icon(
+                  selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                  color: selected ? AppColors.accent : AppColors.textMuted,
+                  size: 20,
                 ),
               ],
             ),
-          ),
+            const SizedBox(height: 10),
+            Text(
+              title,
+              style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            Text(text, style: const TextStyle(color: AppColors.textMuted, fontSize: 12.5, height: 1.35)),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Anladım', style: TextStyle(color: Colors.cyanAccent)),
+      ),
+    );
+  }
+}
+
+class _ScreenThumb extends StatelessWidget {
+  final String label;
+  final Uint8List? image;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _ScreenThumb({required this.label, required this.image, required this.selected, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Ink(
+        width: 170,
+        padding: const EdgeInsets.all(6),
+        decoration: BoxDecoration(
+          color: AppColors.background,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: selected ? AppColors.accent : AppColors.border, width: selected ? 2 : 1),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            AspectRatio(
+              aspectRatio: 16 / 9,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: image != null && image!.isNotEmpty
+                    ? Image.memory(image!, fit: BoxFit.cover, gaplessPlayback: true)
+                    : const ColoredBox(
+                        color: AppColors.surfaceHigh,
+                        child: Icon(Icons.desktop_windows_outlined, color: AppColors.textMuted),
+                      ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Icon(
+                  selected ? Icons.check_circle : Icons.circle_outlined,
+                  size: 16,
+                  color: selected ? AppColors.accent : AppColors.textMuted,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NumberedLine extends StatelessWidget {
+  final int n;
+  final String text;
+  const _NumberedLine(this.n, this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '$n.',
+            style: const TextStyle(color: AppColors.warning, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(text, style: const TextStyle(color: Colors.white, fontSize: 13, height: 1.35)),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _StatusBanner extends StatelessWidget {
+  final String text;
+  final bool error;
+  final Widget? action;
+
+  const _StatusBanner({required this.text, required this.error, this.action});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = error ? AppColors.warning : AppColors.accent;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: [
+          Icon(error ? Icons.info_outline : Icons.sync, color: color, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(color: color, fontWeight: FontWeight.w600, fontSize: 13.5),
+            ),
+          ),
+          ?action,
+        ],
+      ),
+    );
+  }
+}
+
+class _ToggleChip extends StatelessWidget {
+  final bool on;
+  final IconData onIcon;
+  final IconData offIcon;
+  final String onText;
+  final String offText;
+  final VoidCallback onTap;
+
+  const _ToggleChip({
+    required this.on,
+    required this.onIcon,
+    required this.offIcon,
+    required this.onText,
+    required this.offText,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = on ? AppColors.accent : AppColors.danger;
+    return OutlinedButton.icon(
+      onPressed: onTap,
+      icon: Icon(on ? onIcon : offIcon, color: color, size: 20),
+      label: Text(on ? onText : offText, style: TextStyle(color: color)),
+      style: OutlinedButton.styleFrom(
+        side: BorderSide(color: color.withValues(alpha: 0.6)),
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    );
+  }
+}
+
+/// Millisecond clock for measuring glass-to-glass latency (photo both screens).
+/// Lives in its own widget so its 60 fps ticking does not rebuild the page.
+class _LatencyClock extends StatefulWidget {
+  const _LatencyClock();
+
+  @override
+  State<_LatencyClock> createState() => _LatencyClockState();
+}
+
+class _LatencyClockState extends State<_LatencyClock> {
+  Timer? _timer;
+  String _text = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      setState(() {
+        _text = '${two(now.hour)}:${two(now.minute)}:${two(now.second)}.${now.millisecond.toString().padLeft(3, '0')}';
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        const Text(
+          'Gecikme testi saati (iki ekranın fotoğrafını çekip karşılaştırın)',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: AppColors.textMuted, fontSize: 11),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _text,
+          style: const TextStyle(
+            color: AppColors.warning,
+            fontSize: 20,
+            fontFamily: 'monospace',
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ],
     );
   }
 }

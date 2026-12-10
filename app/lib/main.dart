@@ -39,13 +39,11 @@ class TvHomeScreen extends StatefulWidget {
   State<TvHomeScreen> createState() => _TvHomeScreenState();
 }
 
-class _TvHomeScreenState extends State<TvHomeScreen> {
+class _TvHomeScreenState extends State<TvHomeScreen> with PeriodicUpdateCheck {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      UpdateDialog.check(context);
-    });
+    startUpdateChecks();
   }
 
   @override
@@ -61,16 +59,14 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with PeriodicUpdateCheck {
   int _index = 0;
   final Set<int> _visited = {0};
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      UpdateDialog.check(context);
-    });
+    startUpdateChecks();
   }
 
   @override

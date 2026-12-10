@@ -170,10 +170,34 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     try {
-                        val file = File(filePath)
-                        if (!file.exists()) {
+                        val source = File(filePath)
+                        if (!source.exists()) {
                             result.error("FILE_NOT_FOUND", "APK file does not exist", null)
                             return@setMethodCallHandler
+                        }
+                        // Android 8+: the user must allow SpanCast to install apps once.
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !packageManager.canRequestPackageInstalls()
+                        ) {
+                            try {
+                                startActivity(
+                                    Intent(
+                                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        android.net.Uri.parse("package:$packageName")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (_: Exception) {
+                            }
+                            result.success("needs-permission")
+                            return@setMethodCallHandler
+                        }
+                        // Dart's temp dir is code_cache, which the FileProvider does not
+                        // share: always hand the installer a copy under cache/updates.
+                        val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                        val file = File(updatesDir, "SpanCast-update.apk")
+                        if (source.canonicalPath != file.canonicalPath) {
+                            source.copyTo(file, overwrite = true)
+                            source.delete()
                         }
                         val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
                         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -181,7 +205,7 @@ class MainActivity : FlutterActivity() {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
                         }
                         startActivity(intent)
-                        result.success(true)
+                        result.success("started")
                     } catch (e: Exception) {
                         result.error("INSTALL_FAILED", e.message, null)
                     }

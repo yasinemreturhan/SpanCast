@@ -21,4 +21,19 @@ void main() {
     expect(UpdateService.platformView(json, null)['versionCode'], 2);
     expect(UpdateService.platformView({'versionCode': 3}, 'windows')['versionCode'], 3);
   });
+
+  test('windows update script waits for the app, copies files and restarts', () {
+    final script = UpdateService.buildWindowsUpdateScript(
+      pid: 4242,
+      sourceDir: r'C:\Temp\spancast_update\new',
+      installDir: r'D:\Apps\SpanCast',
+    );
+    final lines = script.split('\r\n');
+    expect(lines.first, '@echo off');
+    expect(script, contains('PID eq 4242'));
+    expect(script, contains(r'robocopy "C:\Temp\spancast_update\new" "D:\Apps\SpanCast" /E'));
+    expect(script, contains(r'start "" "D:\Apps\SpanCast\SpanCast.exe"'));
+    // wait loop comes before the copy
+    expect(script.indexOf('goto wait'), lessThan(script.indexOf('robocopy')));
+  });
 }
